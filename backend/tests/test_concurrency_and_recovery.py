@@ -144,3 +144,53 @@ def test_a_job_is_claimed_only_once(container):
     for t in threads:
         t.join()
     assert sum(c is not None for c in claims) == 1
+
+
+# --- An idle worker does not poll (it would keep a serverless database awake) ----------------------
+
+
+def test_idle_worker_sleeps_until_the_next_due_job(container):
+    from datetime import timedelta
+
+    from app.database.models import utcnow
+    from app.worker.job_queue import enqueue
+    from app.worker.runner import Worker
+
+    worker = Worker(container, worker_id="idle-test")
+    assert worker.idle_timeout() == container.settings.worker_idle_max_seconds  # nothing queued: wait to be woken
+    with container.db.session() as session:
+        job = enqueue(session, "process_update", {"update_id": 1}, delay_seconds=90)
+        job.run_after = utcnow() + timedelta(seconds=90)
+    assert 85 <= worker.idle_timeout() <= 90  # a delayed retry: wake up for it, not before
+
+
+def test_idle_worker_wakes_at_once_for_a_new_message(make_container):
+    import threading
+    import time
+
+    from app.api.telegram_webhook import persist_update
+    from app.schemas.telegram import TgUpdate
+    from app.worker.runner import Worker
+    from tests.conftest import ADMIN_ID
+
+    container = make_container(worker_poll_interval_seconds=0.05)
+    worker = Worker(container, worker_id="wake-test")  # subscribes to container.wake_worker()
+    worker.start()
+    try:
+        deadline = time.time() + 5
+        while worker.idle_since is None and time.time() < deadline:
+            time.sleep(0.01)
+        assert worker.idle_since is not None  # idle, waiting up to WORKER_IDLE_MAX_SECONDS (6 h)
+        payload = {
+            "update_id": 77,
+            "message": {"message_id": 1, "date": 0, "chat": {"id": ADMIN_ID, "type": "private"},
+                        "from": {"id": ADMIN_ID, "is_bot": False, "first_name": "A"}, "text": "/help"},
+        }
+        assert persist_update(container, TgUpdate.model_validate(payload), payload)
+        container.wake_worker()  # as the webhook endpoint does right after storing the update
+        deadline = time.time() + 5
+        while not container.telegram.sent and time.time() < deadline:
+            time.sleep(0.01)
+        assert container.telegram.sent and "Commands" in container.telegram.sent[-1]["text"]
+    finally:
+        worker.stop()

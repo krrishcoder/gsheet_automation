@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.database.database import Database
@@ -108,6 +108,12 @@ def fail(db: Database, job: ClaimedJob, error: str, *, delay_seconds: float) -> 
     with db.session() as session:
         session.execute(update(Job).where(Job.id == job.id).values(**values))
     return status
+
+
+def next_due(db: Database):
+    """When the earliest queued job may run (None: the queue is empty)."""
+    with db.session() as session:
+        return session.scalar(select(func.min(Job.run_after)).where(Job.status == JobStatus.QUEUED))
 
 
 def requeue_stale(db: Database, lease_seconds: int) -> int:

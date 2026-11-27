@@ -79,7 +79,17 @@ def test_accepted_update_is_processed_by_the_worker(container):
         assert s.get(TelegramUpdate, 5).processing_status.value == "PROCESSED"
 
 
-def test_health(container):
+def test_health(container, monkeypatch):
     with _client(container) as client:
-        body = client.get("/health").json()
-    assert body["status"] == "ok" and body["database"] == "ok" and body["worker"] == "external"
+        deep = client.get("/health?deep=1").json()
+        assert deep["status"] == "ok" and deep["database"] == "ok" and deep["worker"] == "external"
+
+        # the plain check (Render's health check, uptime pingers) never touches the database,
+        # so it cannot keep a serverless database awake
+        def no_database(*_a, **_k):
+            raise AssertionError("/health touched the database")
+
+        monkeypatch.setattr(container.db, "ping", no_database)
+        monkeypatch.setattr(container.db, "session", no_database)
+        plain = client.get("/health")
+    assert plain.status_code == 200 and plain.json()["status"] == "ok" and "database" not in plain.json()

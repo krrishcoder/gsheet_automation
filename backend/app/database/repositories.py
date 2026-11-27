@@ -201,6 +201,11 @@ class ReportRepository:
         )
         return result.rowcount == 1
 
+    def oldest_pending_confirmation(self) -> datetime | None:
+        return self.session.scalar(
+            select(func.min(OperationalReport.created_at)).where(OperationalReport.status == ReportStatus.PENDING_CONFIRMATION)
+        )
+
     def stale_pending_confirmation(self, older_than: datetime) -> list[OperationalReport]:
         return list(
             self.session.scalars(

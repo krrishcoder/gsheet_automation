@@ -39,6 +39,7 @@ class Worker:
         self._thread: threading.Thread | None = None
         self._last_maintenance = 0.0
         self.last_heartbeat: float | None = None
+        self.idle_since: float | None = None  # set while waiting for work (the heartbeat pauses then)
         container.add_wake_listener(self._wake.set)
 
     # --- Lifecycle --------------------------------------------------------------------------------
@@ -69,12 +70,26 @@ class Worker:
             try:
                 self._maybe_maintain()
                 worked = self.run_once()
+                timeout = None if worked else self.idle_timeout()
             except Exception:  # never let the loop die
                 log.exception("worker loop error")
-                worked = False
+                worked, timeout = False, poll
             if not worked:
-                self._wake.wait(poll)
+                self.idle_since = time.time()
+                self._wake.wait(timeout)
                 self._wake.clear()
+                self.idle_since = None
+
+    def idle_timeout(self) -> float:
+        """Seconds to sleep when there is nothing to do: until the next delayed job (a retry) or the
+        next confirmation to expire, else the safety cap. New work wakes the worker at once, so it
+        never polls; a poll every few seconds would keep a serverless database awake around the clock."""
+        settings = self.container.settings
+        due = [job_queue.next_due(self.container.db), earliest_confirmation_expiry(self.container)]
+        now = utcnow()
+        waits = [(when - now).total_seconds() for when in due if when is not None]
+        wait = min(waits, default=settings.worker_idle_max_seconds)
+        return min(max(wait, settings.worker_poll_interval_seconds), settings.worker_idle_max_seconds)
 
     # --- Work -------------------------------------------------------------------------------------
 
@@ -130,6 +145,12 @@ class Worker:
         if requeued:
             log.warning("re-queued stale jobs", extra={"count": requeued})
         expire_stale_confirmations(self.container)
+
+
+def earliest_confirmation_expiry(container: AppContainer):
+    with container.db.session() as session:
+        oldest = ReportRepository(session).oldest_pending_confirmation()
+    return None if oldest is None else oldest + timedelta(minutes=container.settings.confirmation_ttl_minutes)
 
 
 def expire_stale_confirmations(container: AppContainer) -> int:

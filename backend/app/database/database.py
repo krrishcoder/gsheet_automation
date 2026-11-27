@@ -19,7 +19,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 
 from app.database.models import Base
 
@@ -43,16 +43,10 @@ def build_engine(database_url: str, *, echo: bool = False) -> Engine:
         # Transaction-mode poolers (PgBouncer, Neon "-pooler", Supabase :6543) hand each
         # transaction to any server connection, so psycopg's auto-prepared statements can vanish.
         connect_args["prepare_threshold"] = None
-    # pre_ping + recycle: serverless databases (e.g. Neon) drop idle connections when they suspend.
-    return create_engine(
-        database_url,
-        echo=echo,
-        pool_pre_ping=True,
-        pool_recycle=300,
-        pool_size=5,
-        max_overflow=5,
-        connect_args=connect_args,
-    )
+    # No pool: every unit of work connects and disconnects, so no connection stays open between
+    # Telegram messages and a serverless database (Neon) can scale to zero. Connecting through the
+    # provider's pooler endpoint is cheap, and traffic here is a few messages an hour.
+    return create_engine(database_url, echo=echo, poolclass=NullPool, connect_args=connect_args)
 
 
 def _configure_sqlite(engine: Engine, *, wal: bool) -> None:

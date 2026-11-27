@@ -89,7 +89,11 @@ class Settings(BaseSettings):
 
     # --- Background worker ----------------------------------------------------------------
     run_worker_in_process: bool = True
-    worker_poll_interval_seconds: float = Field(default=2.0, gt=0)
+    worker_poll_interval_seconds: float = Field(default=2.0, gt=0)  # shortest wait between queue checks
+    # When idle the worker does not poll: new work wakes it (webhook, every enqueue), and it sleeps
+    # until the next delayed job or confirmation expiry. This cap is only a safety net. Polling would
+    # keep a serverless database such as Neon from ever scaling to zero (and use up its quota).
+    worker_idle_max_seconds: float = Field(default=6 * 3600, gt=0)
     job_max_attempts: int = Field(default=6, ge=1)
     job_lease_seconds: int = Field(default=600, ge=30)
     job_retry_base_seconds: float = Field(default=15.0, gt=0)

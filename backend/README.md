@@ -122,7 +122,7 @@ backend/
 │   ├── schemas/report.py, telegram.py, sheets.py
 │   └── core/config.py, security.py, logging.py
 ├── scripts/set_webhook.py          register / inspect / delete the webhook
-├── tests/                          276 tests, external APIs faked
+├── tests/                          278 tests, external APIs faked
 ├── deploy/Caddyfile                HTTPS reverse proxy (EC2)
 ├── Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```
@@ -430,6 +430,12 @@ It does **not** need Docker:
   string as the provider gives it (`postgres://` / `postgresql://`, `?sslmode=require` etc.).
   Pooled endpoints (Neon `-pooler`, PgBouncer, Supabase :6543) are supported: the app turns off
   psycopg's automatic prepared statements, which transaction-mode poolers cannot keep.
+* **Letting Neon sleep.** Neon's Free plan has a monthly compute quota (100 CU-hours ≈ 400 hours at
+  0.25 CU) and suspends the database until the next month once it is used up. Neon scales to zero
+  only after 5 minutes without queries or connections, so the app never polls: the worker sleeps
+  until a Telegram message (or a delayed retry) wakes it, `/health` does not touch the database,
+  and connections are closed after each piece of work. The database then runs only a few minutes
+  after each message. Don't point an uptime monitor at `/health?deep=1`.
 * Tables are created on first start; the database user needs permission to create tables.
 
 ### Render (native Python, no Docker) — recommended
@@ -497,9 +503,10 @@ with SQLite. To scale out, move to PostgreSQL (`DATABASE_URL=postgresql+psycopg:
 
 ### Health, logging, monitoring
 
-* `GET /health` → `{"status": "ok"|"degraded", "database": "ok", "worker": {...}, "jobs": {...}}`;
-  503 if the database is unreachable. `degraded` means the worker heartbeat is stale or some jobs are
-  DEAD. Point an uptime monitor (or the ALB target group / Render health check) at it.
+* `GET /health` → `{"status": "ok"|"degraded", "version": "<commit>", "worker": {...}}` without touching
+  the database (safe for Render's health check and uptime monitors); `degraded` means the worker
+  thread stopped or is stuck. `GET /health?deep=1` also checks the database (503 if unreachable)
+  and returns job counts (`degraded` if some jobs are DEAD) — use it by hand, not from a monitor.
 * Logs are JSON lines on stdout (`LOG_FORMAT=json`) with fields such as `update_id`, `report_id`,
   `record_id`, `loader_number`, `worksheet`. Ship them with CloudWatch agent / Render log streams.
   Useful alerts: `"level": "ERROR"`, `"message": "job failed"`, `"record not applied"`.
@@ -519,7 +526,7 @@ Tables are created at startup (`create_all`).
 
 ## 11. Testing
 
-`pytest` runs 276 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
+`pytest` runs 278 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
 dates, Nil, PC, duplicates), totals validation, header detection (single/two-tier/merged/moved
 columns/not row 1), date-row matching (serials and text), column mapping, averages and totals,
 preservation of other cells and formulas, worksheet routing, authorisation per loader, corrections

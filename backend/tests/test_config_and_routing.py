@@ -158,7 +158,9 @@ def test_postgres_engine_disables_prepared_statements_for_poolers(monkeypatch):
     monkeypatch.setattr(db_module, "create_engine", lambda url, **kw: captured.update(kw) or original(url, **kw))
     db_module.build_engine("postgresql+psycopg://u:p@localhost:6543/db").dispose()  # no connection is made
     assert captured["connect_args"] == {"prepare_threshold": None}
-    assert captured["pool_pre_ping"] is True
+    from sqlalchemy.pool import NullPool
+
+    assert captured["poolclass"] is NullPool  # no idle connections: a serverless database can scale to zero
 
 
 @pytest.mark.parametrize(
