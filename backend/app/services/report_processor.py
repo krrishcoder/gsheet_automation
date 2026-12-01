@@ -175,7 +175,7 @@ class ReportProcessor:
                     record.loader_id = loader.id
                     inp.loader_id = loader.id
                     inp.loader_active = loader.is_active
-                    inp.spreadsheet_id = loader.spreadsheet_id
+                    inp.spreadsheet_id = loader.spreadsheet_id_for(report_date.year, report_date.month)
                     mapping = loaders.get_worksheet(loader.id, report_date.year, report_date.month)
                     inp.configured_worksheet = mapping.worksheet_name if mapping and mapping.is_active else None
                     inp.authorized = self.auth.can_submit_for(session, submitter, loader)
@@ -362,7 +362,7 @@ class ReportProcessor:
             if loader is None or not loader.is_active:
                 self._mark(session, record, RecordStatus.FAILED, "LOADER_DISABLED", "Loader was disabled before the update")
                 return RecordStatus.FAILED
-            if loader.spreadsheet_id != record.spreadsheet_id:
+            if loader.spreadsheet_id_for(report.report_date.year, report.report_date.month) != record.spreadsheet_id:
                 self._mark(
                     session,
                     record,

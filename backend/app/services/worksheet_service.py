@@ -97,6 +97,20 @@ def title_matches(title: str, *, loader_number: int, year: int, month: int) -> b
     return numbers == {loader_number} and years == {year} and months == {month}
 
 
+def tab_months(titles: list[str], loader_number: int) -> set[tuple[int, int]]:
+    """(year, month) of every tab that could hold this loader: named for it, or a month tab for all."""
+    found = set()
+    for title in titles:
+        numbers, years, months = _title_tokens(title)
+        if numbers in (set(), {loader_number}) and len(years) == 1 and len(months) == 1:
+            found.add((next(iter(years)), next(iter(months))))
+    return found
+
+
+def month_label(year: int, month: int) -> str:
+    return f"{MONTH_NAMES[month][:3]} {year}"
+
+
 def is_shared_month_tab(title: str, *, year: int, month: int) -> bool:
     """A tab named only for the month (no loader number), e.g. "Nov 2026", "CHP November 2026"."""
     numbers, years, months = _title_tokens(title)

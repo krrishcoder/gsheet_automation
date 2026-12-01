@@ -122,7 +122,7 @@ backend/
 │   ├── schemas/report.py, telegram.py, sheets.py
 │   └── core/config.py, security.py, logging.py
 ├── scripts/set_webhook.py          register / inspect / delete the webhook
-├── tests/                          278 tests, external APIs faked
+├── tests/                          293 tests, external APIs faked
 ├── deploy/Caddyfile                HTTPS reverse proxy (EC2)
 ├── Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```
@@ -205,6 +205,27 @@ python scripts/set_webhook.py set
 
 Repeat `/set_worksheet` every month (or rely on auto-detection when tab names follow the
 *Loader NN mon YYYY* pattern). Changing a spreadsheet URL keeps the month→tab mappings.
+
+**A new spreadsheet each month.** Send the numbers, then the new link (no `<` `>` needed, they are
+ignored if copied from an example):
+
+```
+/set_sheet 1 5 8 11 https://docs.google.com/spreadsheets/d/<december id>/edit
+/set_sheet 1 5 8 11 dec 2026 https://…       ← or name the month the file starts at
+```
+
+A file is used **from a month on**, until a later month that has a file of its own. Earlier months
+keep the file they had, so a late report for 30 Nov, a card entry for November, `/summary … 2026 11`
+and `/check_sheet 11 2026 11` still go to November's file after switching to December's. A report
+previewed before the switch can still be confirmed if its month did not move; one whose month moved
+is refused ("please resend"). Without a month the file starts at the current month — or at the month
+its tabs are named for when they are all for later months (a file set up in advance). A loader
+registered on an empty database with an older file (tabs all for earlier months) starts at the newest
+of those months, so next month's file can follow. A registered loader never moves earlier months to a
+new file unless the month is named, since a copied file may still carry last month's tab names.
+Month forms: `dec 2026`, `december` (nearest one), `12-2026`, `2026-12`, `jan2027`. `/loader_info` and
+`/list_loaders` show which months each file holds. Files are kept in the `loader_spreadsheets` table
+(created at startup); a loader set up earlier uses its single file for every month until it is moved.
 
 **One spreadsheet with tabs for several loaders** (e.g. `Loader 11 nov 2026`, `Loader 01 nov 2026`,
 `Loader 05 nov 2026` in one file): the link identifies the file, never a tab (`#gid=…` is ignored).
@@ -351,7 +372,7 @@ Profit with GST: ₹139,201.66
 | `/summary_loaders [loader …\|all]` | admin | which loaders the boss summary covers |
 | `/card_format` | everyone | the short message for card trips, hour meter and diesel |
 | `/my_reports`, `/report <id>` | user | your recent reports, per-loader results |
-| `/set_sheet [loader …] <url>` | admin | register / change spreadsheet for one or more loaders; without numbers, for every "Loader NN" tab in the file (validates the URL, checks access, shows each loader's tab) |
+| `/set_sheet [loader …] [month year] <url>` | admin | register / change spreadsheet for one or more loaders from a month on (earlier months keep their file); without numbers, for every "Loader NN" tab in the file (validates the URL, checks access, shows each loader's tab) |
 | `/list_loaders`, `/loader_info <loader>` | admin | configuration overview |
 | `/enable_loader`, `/disable_loader <loader>` | admin | stop/resume updates for a loader |
 | `/set_worksheet <loader> <year> <month> "<tab>"` | admin | month → tab mapping (month may be `11` or `nov`) |
@@ -526,12 +547,12 @@ Tables are created at startup (`create_all`).
 
 ## 11. Testing
 
-`pytest` runs 278 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
+`pytest` runs 293 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
 dates, Nil, PC, duplicates), totals validation, header detection (single/two-tier/merged/moved
 columns/not row 1), date-row matching (serials and text), column mapping, averages and totals,
 preservation of other cells and formulas, worksheet routing, authorisation per loader, corrections
 under all three policies, cancel/expiry/double-confirm, partial failures, transient-error retries,
-crash recovery, concurrent updates of one row, job claiming, webhook authentication and idempotency,
+crash recovery, concurrent updates of one row, a new spreadsheet per month, job claiming, webhook authentication and idempotency,
 and the HTTP clients' retry/error mapping.
 
 To run the suite against PostgreSQL: `TEST_DATABASE_URL=postgresql://… pytest`

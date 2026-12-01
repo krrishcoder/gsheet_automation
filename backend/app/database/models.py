@@ -207,12 +207,70 @@ class Loader(Base):
         order_by=lambda: [LoaderWorksheet.year, LoaderWorksheet.month],
     )
     users: Mapped[list[User]] = relationship(secondary=user_loaders, back_populates="loaders")
+    spreadsheets: Mapped[list["LoaderSpreadsheet"]] = relationship(
+        back_populates="loader",
+        cascade="all, delete-orphan",
+        order_by=lambda: [LoaderSpreadsheet.start_year, LoaderSpreadsheet.start_month],
+    )
 
     __table_args__ = (CheckConstraint("loader_number > 0", name="ck_loader_number_positive"),)
 
     @property
     def label(self) -> str:
         return f"Loader {self.loader_number:02d}"
+
+    def files(self) -> list["LoaderSpreadsheet"]:
+        """This loader's files by start month (empty for a loader set up before files were kept per month)."""
+        return sorted(self.spreadsheets, key=lambda entry: entry.start)
+
+    def file_for(self, year: int, month: int) -> tuple[str, str]:
+        """(spreadsheet id, url) of the file that holds this month."""
+        entries = self.files()
+        if not entries:
+            return self.spreadsheet_id, self.spreadsheet_url
+        chosen = entries[0]  # months before the first entry stay with the first file
+        for entry in entries:
+            if entry.start <= (year, month):
+                chosen = entry
+        return chosen.spreadsheet_id, chosen.spreadsheet_url
+
+    def spreadsheet_id_for(self, year: int, month: int) -> str:
+        return self.file_for(year, month)[0]
+
+    def uses_spreadsheet(self, spreadsheet_id: str) -> bool:
+        return spreadsheet_id == self.spreadsheet_id or any(e.spreadsheet_id == spreadsheet_id for e in self.spreadsheets)
+
+
+class LoaderSpreadsheet(Base):
+    """The file a loader uses from a month on, until a later month has a file of its own.
+
+    A new file each month keeps the earlier months on theirs, so late reports and month summaries still
+    find them. Months before the first entry use the first entry's file. A loader without entries
+    (registered before files were kept per month) uses ``Loader.spreadsheet_id`` for every month.
+    """
+
+    __tablename__ = "loader_spreadsheets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    loader_id: Mapped[int] = mapped_column(ForeignKey("loaders.id", ondelete="CASCADE"), index=True)
+    start_year: Mapped[int] = mapped_column(Integer)
+    start_month: Mapped[int] = mapped_column(Integer)
+    spreadsheet_url: Mapped[str] = mapped_column(Text)
+    spreadsheet_id: Mapped[str] = mapped_column(String(128))
+    set_by: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+
+    loader: Mapped[Loader] = relationship(back_populates="spreadsheets")
+
+    __table_args__ = (
+        UniqueConstraint("loader_id", "start_year", "start_month", name="uq_loader_spreadsheet_start"),
+        CheckConstraint("start_month BETWEEN 1 AND 12", name="ck_loader_spreadsheet_month"),
+        CheckConstraint("start_year BETWEEN 2000 AND 2100", name="ck_loader_spreadsheet_year"),
+    )
+
+    @property
+    def start(self) -> tuple[int, int]:
+        return self.start_year, self.start_month
 
 
 class LoaderWorksheet(Base):

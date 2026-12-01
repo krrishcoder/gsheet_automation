@@ -459,7 +459,7 @@ class CardService:
                 blocked = CardBlocked("UNAUTHORIZED", f"You are not authorised for Loader {n:02d}")
             else:
                 card.loader_id = loader.id
-                spreadsheet_id = loader.spreadsheet_id
+                spreadsheet_id = loader.spreadsheet_id_for(inp.entry_date.year, inp.entry_date.month)
                 mapping = loaders.get_worksheet(loader.id, inp.entry_date.year, inp.entry_date.month)
                 configured = mapping.worksheet_name if mapping and mapping.is_active else None
         if blocked:
@@ -529,7 +529,7 @@ class CardService:
             failure = None
             if loader is None or not loader.is_active:
                 failure = (CardStatus.FAILED, "LOADER_DISABLED", "Loader was disabled before the update")
-            elif loader.spreadsheet_id != card.spreadsheet_id:
+            elif loader.spreadsheet_id_for(card.entry_date.year, card.entry_date.month) != card.spreadsheet_id:
                 failure = (CardStatus.CONFLICT, "CONFIGURATION_CHANGED", "The loader's spreadsheet changed; please send it again")
             inp = _Input.of(card)
             spreadsheet_id, worksheet = card.spreadsheet_id, card.worksheet_name

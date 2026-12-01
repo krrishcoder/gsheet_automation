@@ -7,8 +7,9 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from app.database.models import Loader, LoaderWorksheet
+from app.database.models import Loader, LoaderSpreadsheet, LoaderWorksheet
 from app.database.repositories import LoaderRepository, audit
+from app.services.worksheet_service import month_label
 
 _SPREADSHEET_URL_RE = re.compile(
     r"^https://docs\.google\.com/spreadsheets/(?:u/\d+/)?d/(?P<id>[A-Za-z0-9_-]{20,})(?:[/?#].*)?$"
@@ -36,11 +37,44 @@ def parse_loader_number(token: str) -> int:
     return int(match.group("num"))
 
 
+# Start of the file a loader had before files were kept per month: it holds every month before the new one.
+EARLIEST_MONTH = (2000, 1)
+
+
 @dataclass(frozen=True)
 class SetSheetResult:
     loader: Loader
     created: bool
-    previous_url: str | None
+    previous_url: str | None  # file the start month used before (None for a new loader)
+    changed: bool = False  # the start month now uses another file
+    start: tuple[int, int] | None = None
+
+
+def previous_month(year: int, month: int) -> tuple[int, int]:
+    return (year, month - 1) if month > 1 else (year - 1, 12)
+
+
+def file_periods(loader: Loader) -> list[tuple[str, str, str]]:
+    """[(months, spreadsheet id, url)] — which months each of the loader's files holds."""
+    entries = loader.files()
+    if not entries:
+        return [("every month", loader.spreadsheet_id, loader.spreadsheet_url)]
+    periods = []
+    for i, entry in enumerate(entries):
+        nxt = entries[i + 1].start if i + 1 < len(entries) else None
+        end = previous_month(*nxt) if nxt else None
+        if len(entries) == 1:
+            months = "every month"
+        elif i == 0:
+            months = f"up to {month_label(*end)}"
+        elif end is None:
+            months = f"from {month_label(*entry.start)}"
+        elif end == entry.start:
+            months = month_label(*entry.start)
+        else:
+            months = f"{month_label(*entry.start)} – {month_label(*end)}"
+        periods.append((months, entry.spreadsheet_id, entry.spreadsheet_url))
+    return periods
 
 
 class LoaderService:
@@ -56,29 +90,69 @@ class LoaderService:
             )
         return loader
 
-    def set_sheet(self, loader_number: int, url: str, *, actor: int) -> SetSheetResult:
+    def set_sheet(self, loader_number: int, url: str, *, actor: int, start: tuple[int, int]) -> SetSheetResult:
+        """Use this file from ``start`` (year, month) on, until a later month that has a file of its own.
+        Earlier months keep the file they had."""
         spreadsheet_id = extract_spreadsheet_id(url)
         url = url.strip()
+        year, month = start
+        if not 2000 <= year <= 2100 or not 1 <= month <= 12:
+            raise ConfigurationError("Month must be between Jan 2000 and Dec 2100")
         loader = self.repo.get_by_number(loader_number)
         if loader is None:
             loader = Loader(loader_number=loader_number, spreadsheet_url=url, spreadsheet_id=spreadsheet_id, is_active=True)
+            loader.spreadsheets.append(self._entry(start, url, spreadsheet_id, actor))
             self.session.add(loader)
             self.session.flush()
-            audit(self.session, "loader_created", actor=actor, entity_type="loader", entity_id=loader_number, url=url)
-            return SetSheetResult(loader, True, None)
-        previous = loader.spreadsheet_url
-        loader.spreadsheet_url = url
-        loader.spreadsheet_id = spreadsheet_id
+            audit(
+                self.session, "loader_created", actor=actor, entity_type="loader", entity_id=loader_number,
+                url=url, from_month=month_label(year, month),
+            )
+            return SetSheetResult(loader, True, None, changed=True, start=start)
+        previous_id, previous_url = loader.file_for(year, month)
+        if previous_id == spreadsheet_id:
+            return SetSheetResult(loader, False, previous_url, changed=False, start=start)
+        if not loader.spreadsheets:
+            # Set up before files were kept per month: its file so far holds every earlier month.
+            loader.spreadsheets.append(
+                self._entry(EARLIEST_MONTH, loader.spreadsheet_url, loader.spreadsheet_id, None)
+            )
+        entry = next((e for e in loader.spreadsheets if e.start == start), None)
+        if entry is None:
+            loader.spreadsheets.append(self._entry(start, url, spreadsheet_id, actor))
+        else:
+            entry.spreadsheet_url, entry.spreadsheet_id, entry.set_by = url, spreadsheet_id, actor
+        self._drop_repeats(loader)
+        newest = loader.files()[-1]
+        loader.spreadsheet_url, loader.spreadsheet_id = newest.spreadsheet_url, newest.spreadsheet_id
+        self.session.flush()
         audit(
             self.session,
             "loader_sheet_updated",
             actor=actor,
             entity_type="loader",
             entity_id=loader_number,
-            old_url=previous,
+            from_month=month_label(year, month),
+            old_url=previous_url,
             new_url=url,
         )
-        return SetSheetResult(loader, False, previous)
+        return SetSheetResult(loader, False, previous_url, changed=True, start=start)
+
+    @staticmethod
+    def _entry(start: tuple[int, int], url: str, spreadsheet_id: str, actor: int | None) -> LoaderSpreadsheet:
+        return LoaderSpreadsheet(
+            start_year=start[0], start_month=start[1], spreadsheet_url=url, spreadsheet_id=spreadsheet_id, set_by=actor
+        )
+
+    @staticmethod
+    def _drop_repeats(loader: Loader) -> None:
+        """A month that starts the same file as the month before adds nothing."""
+        previous = None
+        for entry in loader.files():
+            if previous is not None and entry.spreadsheet_id == previous.spreadsheet_id:
+                loader.spreadsheets.remove(entry)
+            else:
+                previous = entry
 
     def set_active(self, loader_number: int, active: bool, *, actor: int) -> Loader:
         loader = self.require(loader_number)

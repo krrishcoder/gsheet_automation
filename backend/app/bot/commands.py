@@ -25,7 +25,13 @@ from app.database.repositories import (
 )
 from app.schemas.telegram import TgMessage
 from app.services.google_sheets_service import SheetsError
-from app.services.loader_service import ConfigurationError, LoaderService, extract_spreadsheet_id, parse_loader_number
+from app.services.loader_service import (
+    ConfigurationError,
+    LoaderService,
+    extract_spreadsheet_id,
+    file_periods,
+    parse_loader_number,
+)
 from app.services.summary_service import normalize_phone
 from app.services.sheet_layout import (
     Col,
@@ -39,8 +45,10 @@ from app.services.worksheet_service import (
     MONTH_NAMES,
     WorksheetResolutionError,
     loader_tabs,
+    month_label,
     parse_month,
     resolve_worksheet,
+    tab_months,
 )
 from app.worker.job_queue import JobType, enqueue
 
@@ -247,16 +255,15 @@ def cmd_report(ctx: CommandContext) -> str:
 
 @command(
     "set_sheet",
-    "/set_sheet [loader …] <spreadsheet URL>",
-    "Register a spreadsheet for loaders; without numbers, for every 'Loader NN' tab in it",
+    "/set_sheet [loader …] [month year] <spreadsheet URL>",
+    "Register a spreadsheet for loaders from a month on (earlier months keep their file); "
+    "without numbers, for every 'Loader NN' tab in it",
     admin_only=True,
 )
 def cmd_set_sheet(ctx: CommandContext) -> str:
-    if not ctx.args or not ctx.args[-1].lower().startswith("http"):
-        raise UsageError("Spreadsheet URL is missing")
-    url = ctx.args[-1]
+    today = ctx.container.today()
+    numbers, chosen_month, url = _set_sheet_args(ctx.args, today)
     spreadsheet_id = extract_spreadsheet_id(url)
-    numbers = sorted({parse_loader_number(a) for a in ctx.args[:-1]})
     try:
         info, access_error = ctx.container.sheets.get_spreadsheet_info(spreadsheet_id), None
     except SheetsError as exc:
@@ -278,28 +285,37 @@ def cmd_set_sheet(ctx: CommandContext) -> str:
             )
         numbers = sorted(tabs_by_loader)
 
-    today = ctx.container.today()
-    outcomes: list[tuple[int, str, str | None]] = []  # (loader, state, configured tab this month)
+    current = (today.year, today.month)
+    outcomes: list[tuple[int, str, list[tuple[tuple[int, int], str | None]], list[str]]] = []
     kept_elsewhere: list[int] = []
     with ctx.container.db.session() as session:
         service = LoaderService(session)
         for number in numbers:
             existing = service.repo.get_by_number(number)
-            if auto and existing is not None and existing.spreadsheet_id != spreadsheet_id:
+            start = chosen_month or _start_month(info, number, today, new=existing is None)
+            if auto and existing is not None and existing.spreadsheet_id_for(*start) != spreadsheet_id:
                 kept_elsewhere.append(number)  # never move a loader implicitly
                 continue
-            result = service.set_sheet(number, url, actor=ctx.actor_id)
+            result = service.set_sheet(number, url, actor=ctx.actor_id, start=start)
+            when = month_label(*start)
             if result.created:
-                state = "registered"
-            elif result.previous_url and extract_spreadsheet_id(result.previous_url) == spreadsheet_id:
-                state = "already uses this spreadsheet"
+                state = "registered" if start == current else f"registered (file for {when})"
+            elif not result.changed:
+                state = f"already uses this spreadsheet for {when}"
             else:
-                state = "moved to this spreadsheet (month→tab mappings kept, see /list_worksheets)"
-            outcomes.append((number, state, service.configured_worksheet(result.loader, today.year, today.month)))
+                state = f"uses this spreadsheet from {when} (earlier months keep their file)"
+            files = [
+                f"{months}: {'this file' if sid == spreadsheet_id else _file_link(file_url, sid)}"
+                for months, sid, file_url in file_periods(result.loader)
+            ]
+            # the tab of the start month, and of this month too when it also lives in this file
+            months = [start] + ([current] if start < current and result.loader.spreadsheet_id_for(*current) == spreadsheet_id else [])
+            tabs = [(m, service.configured_worksheet(result.loader, *m)) for m in months]
+            outcomes.append((number, state, tabs, files))
         unregistered_tabs = []
         for n in sorted(set(tabs_by_loader) - set(numbers)):
             loader = service.repo.get_by_number(n)
-            if loader is None or loader.spreadsheet_id != spreadsheet_id:
+            if loader is None or not loader.uses_spreadsheet(spreadsheet_id):
                 unregistered_tabs.append(n)
 
     if info is not None:
@@ -308,8 +324,11 @@ def cmd_set_sheet(ctx: CommandContext) -> str:
         lines = [f"🔗 Access OK: <b>{h(info.title)}</b>", f"Tabs: {tabs}{more}", ""]
     else:
         lines = [f"⚠️ Saved, but the spreadsheet is not accessible yet: {h(access_error.message)}", ""]
-    for number, state, configured in outcomes:
-        lines.append(f"✅ {loader_label(number)} {state}" + _month_tab_note(ctx, number, configured, info, today))
+    for number, state, tabs, files in outcomes:
+        notes = "".join(_month_tab_note(ctx, number, configured, info, month) for month, configured in tabs)
+        lines.append(f"✅ {loader_label(number)} {state}{notes}")
+        if len(files) > 1:
+            lines.extend(f"   • {f}" for f in files)
     for number in kept_elsewhere:
         lines.append(
             f"↪️ {loader_label(number)} has a tab here but already uses another spreadsheet — not changed "
@@ -325,15 +344,74 @@ def cmd_set_sheet(ctx: CommandContext) -> str:
     return "\n".join(lines)
 
 
-def _month_tab_note(ctx: CommandContext, number: int, configured: str | None, info, today) -> str:
-    """Which tab this loader's reports for the current month will use."""
+_SET_SHEET_FILLER = frozenset({"from", "for", "link", "on", "onward", "onwards", "month", "sheet", "url"})
+_MONTH_YEAR_RE = re.compile(r"(?P<m>[a-z]+|\d{1,2})[-/.]?(?P<y>\d{4})")
+_YEAR_MONTH_RE = re.compile(r"(?P<y>\d{4})[-/.](?P<m>\d{1,2})")
+
+
+def _set_sheet_args(args: list[str], today) -> tuple[list[int], tuple[int, int] | None, str]:
+    """Loader numbers, an optional start month ("dec 2026", "december", "12-2026") and the URL.
+    Angle brackets copied from an example ("<December link>") are ignored."""
+    tokens = [t for t in (a.strip().strip("<>").strip() for a in args) if t]
+    if not tokens or not tokens[-1].lower().startswith("http"):
+        raise UsageError("Spreadsheet URL is missing — send the numbers, then the link, e.g. /set_sheet 1 5 8 11 https://docs.google.com/…")
+    url, rest = tokens[-1], tokens[:-1]
+    numbers: list[int] = []
+    month = year = None
+    for token in rest:
+        low = token.lower().strip(",")
+        if low in _SET_SHEET_FILLER:
+            continue
+        glued = _MONTH_YEAR_RE.fullmatch(low) or _YEAR_MONTH_RE.fullmatch(low)
+        if glued and parse_month(glued["m"]):
+            month, year = parse_month(glued["m"]), int(glued["y"])
+        elif low.isalpha() and parse_month(low):
+            month = parse_month(low)
+        elif re.fullmatch(r"\d{4}", low):
+            if month is None or year is not None:
+                raise UsageError(f"Put the month name before the year, e.g. dec {low}")
+            year = int(low)
+        else:
+            numbers.append(parse_loader_number(token))
+    if month is None:
+        return sorted(set(numbers)), None, url
+    if year is None:  # the nearest such month: "jan" in December is next January
+        year = min((today.year - 1, today.year, today.year + 1), key=lambda y: abs((y - today.year) * 12 + month - today.month))
+    if not 2000 <= year <= 2100:
+        raise UsageError(f"Invalid year {year}")
+    return sorted(set(numbers)), (year, month), url
+
+
+def _start_month(info, number: int, today, *, new: bool) -> tuple[int, int]:
+    """The month a file starts at when none was named: this month, unless the file's tabs are all for
+    later months (a file set up in advance). A loader registered now with an older file (its tabs all
+    for earlier months) starts at the newest of them, so next month's file can follow it.
+    A registered loader never moves earlier months to a new file unless the month is named: a copied
+    file may still carry last month's tab names."""
+    current = (today.year, today.month)
+    months = tab_months(info.worksheet_titles, number) if info is not None else set()
+    if not months or current in months:
+        return current
+    later = [m for m in months if m > current]
+    if later:
+        return min(later)
+    return max(months) if new else current
+
+
+def _file_link(url: str, spreadsheet_id: str) -> str:
+    return f'<a href="{h(url)}">file …{h(spreadsheet_id[-6:])}</a>'
+
+
+def _month_tab_note(ctx: CommandContext, number: int, configured: str | None, info, start: tuple[int, int]) -> str:
+    """Which tab this loader's reports for the start month will use."""
     if info is None:
         return ""
+    year, month = start
     try:
         resolution = resolve_worksheet(
             loader_number=number,
-            year=today.year,
-            month=today.month,
+            year=year,
+            month=month,
             configured_name=configured,
             available_titles=info.worksheet_titles,
             auto_detect=ctx.container.settings.worksheet_auto_detect,
@@ -341,7 +419,7 @@ def _month_tab_note(ctx: CommandContext, number: int, configured: str | None, in
     except WorksheetResolutionError as exc:
         return f"\n   ⚠️ {h(exc.message)}"
     how = "auto-selected" if resolution.auto_detected else "mapped"
-    return f" · {MONTH_NAMES[today.month]} tab: '{h(resolution.worksheet_name)}' ({how})"
+    return f" · {MONTH_NAMES[month]} tab: '{h(resolution.worksheet_name)}' ({how})"
 
 
 @command("list_loaders", "/list_loaders", "All loaders and their configuration", admin_only=True)
@@ -353,8 +431,14 @@ def cmd_list_loaders(ctx: CommandContext) -> str:
         lines = ["<b>Loaders</b>"]
         for l in loaders:
             state = "✅ active" if l.is_active else "⛔ disabled"
+            periods = file_periods(l)
+            files = (
+                f"sheet <code>{h(l.spreadsheet_id[:12])}…</code>"
+                if len(periods) == 1
+                else "files " + ", ".join(f"{months} {_file_link(url, sid)}" for months, sid, url in periods)
+            )
             lines.append(
-                f"• <b>{l.label}</b> · {state} · sheet <code>{h(l.spreadsheet_id[:12])}…</code> · "
+                f"• <b>{l.label}</b> · {state} · {files} · "
                 f"{len(l.worksheets)} tab mapping(s) · {len(l.users)} user(s)"
             )
     return "\n".join(lines)
@@ -366,10 +450,14 @@ def cmd_loader_info(ctx: CommandContext) -> str:
     with ctx.container.db.session() as session:
         loader = LoaderService(session).require(number)
         mappings = LoaderRepository(session).list_worksheets(loader.id)
-        lines = [
-            f"<b>{loader.label}</b> — {'✅ active' if loader.is_active else '⛔ disabled'}",
-            f"URL: {h(loader.spreadsheet_url)}",
-            f"Spreadsheet ID: <code>{h(loader.spreadsheet_id)}</code>",
+        periods = file_periods(loader)
+        lines = [f"<b>{loader.label}</b> — {'✅ active' if loader.is_active else '⛔ disabled'}"]
+        if len(periods) == 1:
+            lines += [f"URL: {h(loader.spreadsheet_url)}", f"Spreadsheet ID: <code>{h(loader.spreadsheet_id)}</code>"]
+        else:
+            lines.append("Files:")
+            lines += [f"• {months}: {_file_link(url, sid)}" for months, sid, url in periods]
+        lines += [
             "Worksheets: "
             + (", ".join(f"{m.year}-{m.month:02d} → '{h(m.worksheet_name)}'" for m in mappings[:6]) or "none configured"),
             "Users: " + (", ".join(f"<code>{u.telegram_user_id}</code>" for u in loader.users) or "none (admins only)"),
@@ -410,7 +498,7 @@ def cmd_set_worksheet(ctx: CommandContext) -> str:
     name = " ".join(ctx.args[3:])
     with ctx.container.db.session() as session:
         mapping, previous = LoaderService(session).set_worksheet(number, year, month, name, actor=ctx.actor_id)
-        spreadsheet_id = mapping.loader.spreadsheet_id
+        spreadsheet_id = mapping.loader.spreadsheet_id_for(year, month)
     lines = [f"✅ {loader_label(number)} · {MONTH_NAMES[month]} {year} → '{h(name)}'"]
     if previous and previous != name:
         lines.append(f"(was '{h(previous)}')")
@@ -462,7 +550,7 @@ def cmd_check_sheet(ctx: CommandContext) -> str:
     with ctx.container.db.session() as session:
         service = LoaderService(session)
         loader = service.require(number)
-        spreadsheet_id = loader.spreadsheet_id
+        spreadsheet_id = loader.spreadsheet_id_for(year, month)
         configured = service.configured_worksheet(loader, year, month)
     sheets = ctx.container.sheets
     lines = [f"🔎 <b>{loader_label(number)}</b> · {MONTH_NAMES[month]} {year}"]

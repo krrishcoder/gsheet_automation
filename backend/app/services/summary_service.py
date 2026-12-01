@@ -105,7 +105,7 @@ class SummaryService:
                 if loader is None or not loader.is_active:
                     continue
                 mapping = loaders.get_worksheet(loader.id, year, month)
-                targets.append((n, loader.spreadsheet_id, mapping.worksheet_name if mapping and mapping.is_active else None))
+                targets.append((n, loader.spreadsheet_id_for(year, month), mapping.worksheet_name if mapping and mapping.is_active else None))
         grids: dict[tuple[str, str], SheetGrid] = {}  # one read per tab
         summaries = []
         for n, spreadsheet_id, configured in targets:
