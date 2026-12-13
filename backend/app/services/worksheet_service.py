@@ -97,11 +97,33 @@ def title_matches(title: str, *, loader_number: int, year: int, month: int) -> b
     return numbers == {loader_number} and years == {year} and months == {month}
 
 
+# "Loader 11 Operator Attance" / "Operator Attendance": a table (or tab) of who ran each shift. Its
+# headers may read "1st Shift Trips" (copied from the card block), so the title decides its kind.
+OPERATOR_TITLE_RE = re.compile(r"operator|attend|attan", re.I)
+
+
+def is_operator_tab(title: str) -> bool:
+    """"Operator Attance Dec 2026": the month's operator attendance, never a loader's report tab."""
+    return bool(OPERATOR_TITLE_RE.search(title))
+
+
+def operator_tabs(titles: list[str], *, loader_number: int, year: int, month: int) -> list[str]:
+    """Operator attendance tabs for the month: for all loaders, or named for this one."""
+    found = []
+    for title in titles:
+        numbers, years, months = _title_tokens(title)
+        if is_operator_tab(title) and years == {year} and months == {month} and numbers in (set(), {loader_number}):
+            found.append(title)
+    return found
+
+
 def tab_months(titles: list[str], loader_number: int) -> set[tuple[int, int]]:
     """(year, month) of every tab that could hold this loader: named for it, or a month tab for all."""
     found = set()
     for title in titles:
         numbers, years, months = _title_tokens(title)
+        if is_operator_tab(title):
+            continue
         if numbers in (set(), {loader_number}) and len(years) == 1 and len(months) == 1:
             found.add((next(iter(years)), next(iter(months))))
     return found
@@ -145,11 +167,12 @@ def resolve_worksheet(
         raise WorksheetResolutionError(
             "WORKSHEET_NOT_CONFIGURED", f"No worksheet configured for {period}. Admin: {setup}"
         )
-    candidates = [t for t in available_titles if title_matches(t, loader_number=loader_number, year=year, month=month)]
+    titles = [t for t in available_titles if not is_operator_tab(t)]  # "Operator Attance Dec 2026"
+    candidates = [t for t in titles if title_matches(t, loader_number=loader_number, year=year, month=month)]
     shared = False
     if not candidates:
         # One tab for the month holding every loader's table, e.g. "Nov 2026" or "CHP nov 2026".
-        candidates = [t for t in available_titles if is_shared_month_tab(t, year=year, month=month)]
+        candidates = [t for t in titles if is_shared_month_tab(t, year=year, month=month)]
         shared = True
     if len(candidates) == 1:
         return WorksheetResolution(candidates[0], auto_detected=True, shared=shared)

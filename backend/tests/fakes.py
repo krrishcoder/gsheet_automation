@@ -296,6 +296,35 @@ def add_card_block(
     return rows
 
 
+def add_operator_block(
+    ws: FakeWorksheet,
+    *,
+    top: int,
+    left: int = 3,
+    loader_number: int = 11,
+    year: int = 2026,
+    month: int = 11,
+    title: str = "Loader {n} Operator Attance",
+) -> dict[date, int]:
+    """Like the real "Loader 11 Operator Attance" table (title at C3, header at C4): Date and one column
+    per shift, headed "1st Shift Trips" as in the real sheet although the cells hold names."""
+
+    def at(offset: int, row: int) -> str:
+        return f"{column_letter(left + offset)}{row}"
+
+    ws.set(at(0, top), title.format(n=f"{loader_number:02d}"))
+    for offset, header in enumerate(["Date", "1st Shift Trips", "2nd Shift Trips", "3rd Shift Trips"]):
+        ws.set(at(offset, top + 1), header)
+    rows: dict[date, int] = {}
+    d, row = date(year, month, 1), top + 2
+    while d.month == month:
+        ws.set(at(0, row), serial(d), formatted=d.strftime("%d-%m-%Y"))
+        rows[d] = row
+        d += timedelta(days=1)
+        row += 1
+    return rows
+
+
 def add_hm_block(ws: FakeWorksheet, *, top: int, left: int = 31, loader_number: int = 11, year: int = 2026, month: int = 11) -> dict[date, int]:
     """Like the real "Loader 11 Opening and Closing" (title AE41, header AE42): Date and an
     opening / closing hour-meter column per shift."""

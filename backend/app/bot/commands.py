@@ -33,12 +33,14 @@ from app.services.loader_service import (
     parse_loader_number,
 )
 from app.services.summary_service import normalize_phone
+from app.services.operator_service import OperatorError, OperatorService, is_code
 from app.services.sheet_layout import (
     Col,
     SheetLayoutError,
     column_letter,
     date_rows_summary,
     find_report_tables,
+    locate_block,
     locate_table,
 )
 from app.services.worksheet_service import (
@@ -46,6 +48,7 @@ from app.services.worksheet_service import (
     WorksheetResolutionError,
     loader_tabs,
     month_label,
+    operator_tabs,
     parse_month,
     resolve_worksheet,
     tab_months,
@@ -604,7 +607,31 @@ def cmd_check_sheet(ctx: CommandContext) -> str:
             lines.append(f"⚠️ {len(outside)} date row(s) are outside {MONTH_NAMES[month]} {year}")
     else:
         lines.append("⚠️ No date rows found below the header")
+    lines.append(_operator_table_line(ctx, number, spreadsheet_id, info, tab, year, month))
     return "\n".join(lines)
+
+
+def _operator_table_line(ctx: CommandContext, number: int, spreadsheet_id: str, info, main_grid, year: int, month: int) -> str:
+    """Where operator codes from card messages will be written (the loader's tab or an operator tab)."""
+    settings = ctx.container.settings
+    try:
+        tabs = operator_tabs(info.worksheet_titles, loader_number=number, year=year, month=month)
+        grids = [main_grid] + [ctx.container.sheets.read_grid(spreadsheet_id, t) for t in tabs if t != main_grid.title]
+    except SheetsError as exc:
+        return f"⚠️ Operator table: could not read the operator tab ({h(exc.message)})"
+    found = []
+    for grid in grids:
+        try:
+            found.append(locate_block(grid, number, "operator", settings.sheet_column_map, scan_rows=settings.sheet_header_scan_rows))
+        except SheetLayoutError:
+            continue
+    if not found:
+        return "Operator table: none (only needed for operator codes in card messages)"
+    if len(found) > 1:
+        return "⚠️ Operator table: more than one — " + "; ".join(f"'{h(b.grid.title)}' {h(b.region.describe())}" for b in found)
+    block = found[0]
+    shifts = ", ".join(column_letter(block.columns[f"op{n}"]) for n in (1, 2, 3))
+    return f"Operator table: {h(block.region.describe())} in '{h(block.grid.title)}' · shifts → {shifts}"
 
 
 # --- Users & access (admin) -----------------------------------------------------------------
@@ -840,6 +867,66 @@ def cmd_boss_list(ctx: CommandContext) -> str:
             + "\n".join(f"• {h(r.name or '')} <code>+{r.phone}</code>" for r in recipients)
             + f"\n\nCovers: {covers} (/summary_loaders)\nSent after every sheet update: {auto}"
         )
+
+
+# --- Operators ------------------------------------------------------------------------------------
+
+
+def _raw_args(ctx: CommandContext) -> str:
+    """The text after the command, line breaks kept (names may come one per line)."""
+    return re.sub(r"^/\S+[ \t]*", "", (ctx.message.content or "").strip(), count=1)
+
+
+@command(
+    "operator_add",
+    "/operator_add <name> [CODE], <name> …",
+    "Add operators; the code is the first two letters (SO for Sohel, SA1/SA2 when two match)",
+    admin_only=True,
+)
+def cmd_operator_add(ctx: CommandContext) -> str:
+    parts = [p.strip() for p in re.split(r"[,\n;]+", _raw_args(ctx)) if p.strip()]
+    if not parts:
+        raise UsageError("Operator name is missing")
+    lines: list[str] = []
+    with ctx.container.db.session() as session:
+        service = OperatorService(session)
+        for part in parts:
+            words = part.split()
+            code = words.pop() if len(words) > 1 and words[-1].isupper() and is_code(words[-1]) else None
+            try:
+                added = service.add(" ".join(words), code=code, actor=ctx.actor_id)
+            except OperatorError as exc:
+                lines.append(f"⚠️ {h(exc)}")
+                continue
+            lines.append(f"✅ <b>{h(added.operator.code)}</b> = {h(added.operator.name)}")
+            lines += [
+                f"   ↪️ {h(op.name)} is now <b>{h(op.code)}</b> (was {h(old)}) — two names start with {h(old)}"
+                for op, old in added.renumbered
+            ]
+    lines.append("\nWrite the code at the end of the shift's line: <code>T1 52 O1 4805.7 C1 4811.7 SO</code>")
+    return "\n".join(lines)
+
+
+@command("operator_remove", "/operator_remove <code or name>", "Remove an operator", admin_only=True)
+def cmd_operator_remove(ctx: CommandContext) -> str:
+    if not ctx.args:
+        raise UsageError("Operator code or name is missing")
+    with ctx.container.db.session() as session:
+        op = OperatorService(session).remove(" ".join(ctx.args), actor=ctx.actor_id)
+        if op is None:
+            return f"No operator '{h(' '.join(ctx.args))}'. Send /operators for the list."
+        return f"🗑 Removed {h(op.code)} = {h(op.name)}. Names already in the sheet stay."
+
+
+@command("operators", "/operators", "Operator codes for card messages")
+def cmd_operators(ctx: CommandContext) -> str:
+    with ctx.container.db.session() as session:
+        operators = OperatorService(session).list_all()
+        if not operators:
+            return "No operators yet. Admin: <code>/operator_add Sohel, Guddu, Bindesh</code>"
+        lines = ["<b>Operators</b> (code = name)"] + [f"• <b>{h(op.code)}</b> = {h(op.name)}" for op in operators]
+    lines.append("\nIn a card message: <code>T1 52 O1 4805.7 C1 4811.7 SO</code>")
+    return "\n".join(lines)
 
 
 # --- History, retries, corrections (admin) --------------------------------------------------------

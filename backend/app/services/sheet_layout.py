@@ -17,7 +17,7 @@ from enum import Enum
 from app.schemas.sheets import CellValue, CellWrite, SheetGrid
 from app.services.calculations import RowComputation, ShiftValues
 from app.services.report_parser import parse_date_value
-from app.services.worksheet_service import loader_number_in_title
+from app.services.worksheet_service import OPERATOR_TITLE_RE, loader_number_in_title
 
 
 class Col(str, Enum):
@@ -493,6 +493,13 @@ def _daily_key(label: str) -> str | None:
     return None
 
 
+def _operator_key(label: str) -> str | None:
+    shift = _shift_of(label)
+    if not shift or _OPEN_RE.search(label) or _CLOSE_RE.search(label) or _SPEED_RE.search(label):
+        return None
+    return f"op{shift}"
+
+
 def _log_key(label: str) -> str | None:
     if _shift_of(label):
         return None
@@ -513,6 +520,7 @@ class BlockKind:
     optional: tuple[str, ...]
     example: str  # how to title and head such a block ({n} = loader number)
     forbidden: tuple[str, ...] = ()  # a column with this key means a different kind of block
+    title: re.Pattern | None = None  # only a table titled like this is of this kind (and of no other)
 
 
 BLOCK_KINDS = {
@@ -546,6 +554,14 @@ BLOCK_KINDS = {
         ("hm", "avg", "qty", "trip_avg"),
         "'Loader {n}' with the columns Date, HSD, HM, Total TRIP, AVG",
         forbidden=("per_shift",),
+    ),
+    "operator": BlockKind(
+        "Operator attendance table",
+        _operator_key,
+        ("op1", "op2", "op3"),
+        (),
+        "'Loader {n} Operator Attendance' with the columns Date, 1st Shift, 2nd Shift, 3rd Shift",
+        title=OPERATOR_TITLE_RE,
     ),
     "speed": BlockKind(
         "speed block",
@@ -616,6 +632,9 @@ def locate_block(
     for table in find_tables(grid):
         if table.loader_number != loader_number or _is_report_table(grid, table, configured, scan_rows):
             continue
+        owner = next((name for name, k in BLOCK_KINDS.items() if k.title and k.title.search(table.title or "")), None)
+        if owner != (kind if spec.title else None):
+            continue  # a titled kind's table is that kind only ("Operator Attance" is no card block)
         sub = _region(grid, table)
         try:
             layout, columns = detect_block_layout(sub, kind, scan_rows=scan_rows)

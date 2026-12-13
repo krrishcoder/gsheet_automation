@@ -11,8 +11,9 @@ from app.container import AppContainer
 from app.database.models import CardEntry, CardStatus, UpdateStatus, User, utcnow
 from app.database.repositories import CardRepository, audit
 from app.schemas.telegram import TgCallbackQuery, TgMessage
-from app.services.card_parser import CARD_FORMAT, CardParseError, parse_card
+from app.services.card_parser import CARD_FORMAT, CardParseError, ParsedCard, parse_card
 from app.services.card_service import fmt_dec
+from app.services.operator_service import OperatorService
 from app.services.telegram_service import TelegramApiError, inline_keyboard
 from app.worker.job_queue import JobType, enqueue
 
@@ -27,7 +28,9 @@ CARD_FORMAT_HELP = (
     "<code>H 132.4 4276.2</code> diesel refill: litres, then the HM at the refill → hsd avg (new row, date "
     "filled in) and HSD Fuel in Card Details. One <code>H</code> per refill.\n"
     "<code>T 110</code> (a space, no shift) the day's total trips, for a loader with one row per day "
-    "(Loader 8): <code>L08 10-11 H 120 5355.2 T 110</code> → HSD, HM, Total TRIP and the AVG formula.\n\n"
+    "(Loader 8): <code>L08 10-11 H 120 5355.2 T 110</code> → HSD, HM, Total TRIP and the AVG formula.\n"
+    "<code>SO</code> operator code at the end of the shift's line (anywhere if the message has one shift) → "
+    "the operator's full name in the Operator Attendance table. /operators lists the codes.\n\n"
     "• Send only what you have, e.g. <code>L11 10-11 C3 4291.5</code>; other cells are left as they are.\n"
     "• A value already in the sheet is replaced only after you see it in the preview and confirm.\n"
     "• A refill sent again (same litres and HM) is not added twice.\n"
@@ -59,6 +62,11 @@ def _state(cell: dict) -> str:
     if cell["before"] == cell["after"]:
         return "already in sheet"
     return "new" if cell["before"] is None else f"⚠️ replaces {cell['before']}"
+
+
+def _ref(key: str) -> str:
+    """"Operator Attance Dec 2026!D9" -> "D9" (the tab is named on the section line)."""
+    return key.rsplit("!", 1)[-1]
 
 
 def _chp(card_trips: int, report_trips: dict | None, shift: int) -> str:
@@ -127,6 +135,16 @@ def _sections(card: CardEntry) -> list[str]:
                 avg = f" · avg {r['avg']} L/h" if r.get("avg") else " · avg: no earlier refill to compare"
                 out.append(f"• {r['litres']} L at HM {r['hm']} → new row {r['row']}{avg}")
 
+    operators = [(ref, c) for ref, c in cells.items() if c["block"] == "operator"]
+    if operators:
+        tab = (preview.get("tabs") or {}).get("operator")
+        where = f"{blocks.get('operator', 'Operator table')}" + (f" in '{tab}'" if tab else "")
+        out.append(f"Operator — {where}, row {rows.get('operator')}")
+        codes = {(o["shift"], o["name"]): o["code"] for o in card.operators or []}
+        for ref, c in operators:
+            code = " ".join(codes.get((c["shift"], n.strip()), "") for n in str(c["write"]).split(",")).strip()
+            out.append(f"• {_SHIFT[c['shift']]}: {c['write']}" + (f" ({code})" if code else "") + f" ({_ref(ref)}, {_state(c)})")
+
     for ref, c in [(ref, c) for ref, c in cells.items() if c["kind"] == "hsd" and c["block"] == "card"]:
         parts = []
         if c["added"]:
@@ -179,6 +197,8 @@ def render_card_result(card: CardEntry) -> str:
             lines.append(f"• {_SHIFT[c['shift']]} shift {what} HM {c['after']} ({ref})")
         elif c["kind"] == "hsd":
             lines.append(f"• HSD Fuel {h(_litres(c['existing'] + c['added']))} ({ref})")
+        elif c["block"] == "operator":
+            lines.append(f"• {_SHIFT[c['shift']]} shift operator {h(c['write'])} ({h(_ref(ref))})")
     for r in preview.get("refills") or []:
         if r["state"] == "new":
             avg = f", avg {r['avg']} L/h" if r.get("avg") else ""
@@ -188,6 +208,27 @@ def render_card_result(card: CardEntry) -> str:
 
 
 # --- Message ------------------------------------------------------------------------------------
+
+
+def resolve_operators(service: OperatorService, parsed: ParsedCard) -> tuple[list[dict], list[str]]:
+    """The message's operator words -> [{"shift", "code", "name"}], or what is wrong with them."""
+    found, unknown = service.resolve([word for word, _ in parsed.operator_words])
+    problems = [
+        f"'{word}' is not an operator code — send /operators for the codes (admin: /operator_add <name>)" for word in unknown
+    ]
+    operators: list[dict] = []
+    for word, shift in parsed.operator_words:
+        op = found.get(word)
+        if op is None:
+            continue
+        if shift is None:
+            where = "the message has several shifts" if len(parsed.shifts) > 1 else "the message has no shift"
+            problems.append(f"Operator {op.code} ({op.name}): which shift? Put it on the shift's line, e.g. 'T1 52 {op.code}' ({where})")
+            continue
+        entry = {"shift": shift, "code": op.code, "name": op.name}
+        if entry not in operators:
+            operators.append(entry)
+    return operators, problems
 
 
 def handle_card_message(container: AppContainer, update_id: int, message: TgMessage) -> UpdateStatus:
@@ -230,6 +271,16 @@ def handle_card_message(container: AppContainer, update_id: int, message: TgMess
             )
             return UpdateStatus.PROCESSED
         with db.session() as session:
+            operators, problems = resolve_operators(OperatorService(session), parsed)
+        if problems:
+            errors = "\n".join(f"• {h(e)}" for e in problems)
+            telegram.send_message(
+                chat.id,
+                f"⚠️ Could not read this card message:\n{errors}",
+                reply_to_message_id=message.message_id,
+            )
+            return UpdateStatus.PROCESSED
+        with db.session() as session:
             card = CardEntry(
                 loader_number=parsed.loader_number,
                 entry_date=parsed.entry_date,
@@ -239,6 +290,7 @@ def handle_card_message(container: AppContainer, update_id: int, message: TgMess
                 hm_readings={f"o{k}": str(v) for k, v in parsed.opening.items()}
                 | {f"c{k}": str(v) for k, v in parsed.closing.items()},
                 refills=[{"litres": str(r.litres), "hm": None if r.hm is None else str(r.hm)} for r in parsed.refills],
+                operators=operators or None,
                 telegram_user_id=user.telegram_user_id,
                 chat_id=chat.id,
                 source_message_id=message.message_id,
@@ -259,6 +311,7 @@ def handle_card_message(container: AppContainer, update_id: int, message: TgMess
                 trips=card.trips,
                 hm=card.hm_readings,
                 refills=card.refills,
+                operators=card.operators,
             )
 
     container.cards.preview(card_id)

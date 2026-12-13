@@ -10,6 +10,8 @@ a day can be filled shift by shift:
 * daily table, for a loader kept as one row per day ("Loader 8": Date, HSD, HM, Total TRIP, AVG):
   ``T <trips>`` the day's trips; a refill adds its litres to HSD, puts the day's latest HM in HM,
   and AVG gets ``=HSD/(HM - previous day's HM)``
+* operator table ("Loader 11 Operator Attance", in the loader's tab or in the month's operator tab
+  such as "Operator Attance Dec 2026"): the full name of each shift's operator
 
 Rules:
 * Trips and HM readings are absolute: a different value already in a cell is shown as a change.
@@ -28,6 +30,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -55,7 +58,7 @@ from app.services.sheet_layout import (
     locate_table,
     read_row_state,
 )
-from app.services.worksheet_service import WorksheetResolutionError, resolve_worksheet
+from app.services.worksheet_service import WorksheetResolutionError, operator_tabs, resolve_worksheet
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +88,8 @@ def cell_state(kind: str, cell: CellValue, ref: str) -> Any:
         return cell_to_int(cell, what=ref)
     if cell.formula:
         return cell.formula.replace(" ", "")
+    if kind == "text":
+        return None if cell.is_empty else cell.text.strip() or None
     if kind == "date":
         found = cell_to_date(cell)
         return found.isoformat() if found else (None if cell.is_empty else cell.text)
@@ -119,15 +124,27 @@ class CardPlan:
     refills: list[dict[str, Any]] = field(default_factory=list)
     changes: list[str] = field(default_factory=list)  # filled cells that would get a different value
     warnings: list[str] = field(default_factory=list)
+    tabs: dict[str, str] = field(default_factory=dict)  # block kind -> its tab, when not the loader's own
+    main_tab: str | None = None  # the loader's tab; a cell in another tab is keyed "Tab!D9"
 
     @property
     def writes(self) -> list[str]:
         return [ref for ref, c in self.cells.items() if c["before"] != c["after"]]
 
+    def key(self, block: Block, key: str, row: int) -> str:
+        return cell_key(block, key, row, self.main_tab)
+
     def add(self, block: Block, key: str, row: int, kind: str, before: Any, after: Any, write: Any, **extra: Any) -> None:
-        self.cells[block.ref(key, row)] = {
-            "block": block.kind, "key": key, "row": row, "kind": kind, "before": before, "after": after, "write": write, **extra
-        }
+        cell = {"block": block.kind, "key": key, "row": row, "kind": kind, "before": before, "after": after, "write": write, **extra}
+        if self.main_tab is not None and block.grid.title != self.main_tab:
+            cell["tab"] = block.grid.title
+            self.tabs[block.kind] = block.grid.title
+        self.cells[self.key(block, key, row)] = cell
+
+
+def cell_key(block: Block, key: str, row: int, main_tab: str | None) -> str:
+    ref = block.ref(key, row)
+    return ref if main_tab is None or block.grid.title == main_tab else f"{block.grid.title}!{ref}"
 
 
 def _read(block: Block, key: str, row: int, kind: str, *, needed: bool) -> Any:
@@ -158,7 +175,7 @@ def plan_card_block(plan: CardPlan, block: Block, row: int, trips: dict[int, int
         key = f"trips{shift}"
         if shift in trips:
             _value_cell(plan, block, key, row, "trips", trips[shift], trips[shift])
-            plan.cells[block.ref(key, row)]["shift"] = shift
+            plan.cells[plan.key(block, key, row)]["shift"] = shift
             plan.day[f"t{shift}"] = trips[shift]
         else:
             plan.day[f"t{shift}"] = _read(block, key, row, "trips", needed=False)
@@ -199,7 +216,7 @@ def _plan_fills(plan: CardPlan, block: Block, row: int, fills: list[Decimal]) ->
         existing=[fmt_dec(f) for f in existing], added=[fmt_dec(f) for f in added], already=[fmt_dec(f) for f in already],
     )
     plan.day["hsd"] = [fmt_dec(f) for f in after_fills]
-    return plan.cells[block.ref("hsd", row)]
+    return plan.cells[plan.key(block, "hsd", row)]
 
 
 def plan_daily_block(
@@ -262,7 +279,7 @@ def plan_hm_block(plan: CardPlan, block: Block, row: int, opening: dict[int, Dec
         for key, sent in ((f"open{shift}", opening.get(shift)), (f"close{shift}", closing.get(shift))):
             if sent is not None:
                 _value_cell(plan, block, key, row, "hm", fmt_dec(sent), float(sent))
-                plan.cells[block.ref(key, row)]["shift"] = shift
+                plan.cells[plan.key(block, key, row)]["shift"] = shift
                 after[key] = sent
             else:
                 after[key] = _dec(_read(block, key, row, "hm", needed=False))
@@ -288,6 +305,23 @@ def plan_hm_block(plan: CardPlan, block: Block, row: int, opening: dict[int, Dec
             "close": None if c is None else fmt_dec(c),
             "hours": fmt_dec(c - o) if o is not None and c is not None else None,
         }
+
+
+def plan_operator_block(plan: CardPlan, block: Block, row: int, operators: dict[int, list[str]]) -> None:
+    """Each shift's operator, by full name ("Sohel"; two operators: "Sohel, Guddu"). A name already
+    there in another case or with spaces ("sohel ") counts as the same."""
+    plan.rows["operator"], plan.blocks["operator"] = row, block.region.title or ""
+    for shift, names in sorted(operators.items()):
+        key, name = f"op{shift}", ", ".join(names)
+        ref = block.ref(key, row)
+        cell = block.grid.cell(row, block.columns[key])
+        if cell.formula:
+            raise CardBlocked("TARGET_HAS_FORMULA", f"{ref} contains a formula; not overwriting it")
+        before = cell_state("text", cell, ref)
+        after = before if before is not None and before.casefold() == name.casefold() else name
+        plan.add(block, key, row, "text", before, after, name, shift=shift)
+        if before is not None and before != after:
+            plan.changes.append(f"{ref} {before} → {after}")
 
 
 def plan_refill_log(plan: CardPlan, block: Block, entry_date: date, refills: list[tuple[Decimal, Decimal]]) -> None:
@@ -346,6 +380,7 @@ class _Input:
     fills: list[Decimal]  # every fill, for HSD Fuel
     refills: list[tuple[Decimal, Decimal]]  # fills with their HM, for the log
     total_trips: int | None = None  # the day's trips (a loader without shifts)
+    operators: dict[int, list[str]] = field(default_factory=dict)  # shift -> full names
 
     @classmethod
     def of(cls, card) -> "_Input":
@@ -359,7 +394,15 @@ class _Input:
             fills=[Decimal(f) for f in card.hsd_fills or []],
             refills=[(Decimal(r["litres"]), Decimal(r["hm"])) for r in card.refills or [] if r.get("hm") is not None],
             total_trips=(card.trips or {}).get("total"),
+            operators=_operators_by_shift(card.operators),
         )
+
+
+def _operators_by_shift(entries: list[dict] | None) -> dict[int, list[str]]:
+    shifts: dict[int, list[str]] = {}
+    for entry in entries or []:
+        shifts.setdefault(int(entry["shift"]), []).append(entry["name"])
+    return shifts
 
 
 class CardService:
@@ -383,9 +426,11 @@ class CardService:
         except SheetLayoutError:
             return None
 
-    def plan(self, grid: SheetGrid, inp: _Input) -> CardPlan:
-        """Every cell this entry would write, as the sheet is now. Raises SheetLayoutError / CardBlocked."""
-        plan, n = CardPlan(), inp.loader_number
+    def plan(self, grid: SheetGrid, inp: _Input, operator_grids: list[SheetGrid] = ()) -> CardPlan:
+        """Every cell this entry would write, as the sheet is now. Raises SheetLayoutError / CardBlocked.
+        The operator table may sit in the loader's tab or in one of ``operator_grids`` (the month's
+        operator tabs)."""
+        plan, n = CardPlan(main_tab=grid.title), inp.loader_number
         hsd_only = len(inp.fills) > len(inp.refills)  # long-form "HSD:" fills, without an HM
         any_trips = bool(inp.trips) or inp.total_trips is not None  # looked up both ways for a helpful error
         card = self._find(grid, n, "card") if any_trips or inp.fills else None
@@ -418,7 +463,33 @@ class CardService:
             plan_hm_block(plan, hm, find_date_row(hm.grid, hm.layout, inp.entry_date), inp.opening, inp.closing)
         if log is not None:
             plan_refill_log(plan, log, inp.entry_date, inp.refills)
+        if inp.operators:
+            block = self._operator_block(grid, n, operator_grids)
+            plan_operator_block(plan, block, find_date_row(block.grid, block.layout, inp.entry_date), inp.operators)
         return plan
+
+    def _operator_block(self, grid: SheetGrid, n: int, operator_grids: list[SheetGrid]) -> Block:
+        found = []
+        for g in [grid, *operator_grids]:
+            try:
+                found.append(self._block(g, n, "operator"))
+            except SheetLayoutError as exc:
+                if exc.code == "BLOCK_AMBIGUOUS":
+                    raise CardBlocked(exc.code, exc.message) from exc
+        if len(found) == 1:
+            return found[0]
+        where = ", ".join(f"'{g.title}'" for g in [grid, *operator_grids])
+        if found:
+            raise CardBlocked(
+                "BLOCK_AMBIGUOUS",
+                f"Loader {n:02d} has {len(found)} Operator tables: " + "; ".join(f"'{b.grid.title}' {b.region.describe()}" for b in found),
+            )
+        raise CardBlocked(
+            "BLOCK_NOT_FOUND",
+            f"No Operator table for Loader {n:02d} in {where}. Add a table titled 'Loader {n:02d} Operator Attendance' "
+            "(Date, 1st Shift, 2nd Shift, 3rd Shift) to the loader's tab or to a tab such as 'Operator Attendance "
+            "<month> <year>'",
+        )
 
     def _report_trips(self, grid: SheetGrid, loader_number: int, entry_date: date, shared: bool) -> dict[str, int | None] | None:
         """The CHP report's trips for that day (from the loader's shift table), for comparison only."""
@@ -478,11 +549,15 @@ class CardService:
             )
             values.update(spreadsheet_id=spreadsheet_id, worksheet_name=resolution.worksheet_name)
             grid = self.sheets.read_grid(spreadsheet_id, resolution.worksheet_name)
-            plan = self.plan(grid, inp)
+            operator_grids = []
+            if inp.operators:  # the month's operator tab(s), e.g. "Operator Attance Dec 2026"
+                tabs = operator_tabs(info.worksheet_titles, loader_number=n, year=inp.entry_date.year, month=inp.entry_date.month)
+                operator_grids = [self.sheets.read_grid(spreadsheet_id, t) for t in tabs if t != resolution.worksheet_name]
+            plan = self.plan(grid, inp, operator_grids)
         except (SheetsError, WorksheetResolutionError, SheetLayoutError, CardBlocked) as exc:
             return self._set(card_id, CardStatus.BLOCKED, exc.code, exc.message, **values)
 
-        values["sheet_row"] = plan.rows.get("card") or plan.rows.get("daily") or plan.rows.get("hm")
+        values["sheet_row"] = plan.rows.get("card") or plan.rows.get("daily") or plan.rows.get("hm") or plan.rows.get("operator")
         values["preview"] = {
             "cells": plan.cells,
             "rows": plan.rows,
@@ -490,6 +565,7 @@ class CardService:
             "day": plan.day,
             "hours": plan.hours,
             "refills": plan.refills,
+            "tabs": plan.tabs,
             "changes": plan.changes,
             "warnings": plan.warnings,
             "report_trips": self._report_trips(grid, n, inp.entry_date, resolution.shared) if inp.trips else None,
@@ -537,8 +613,11 @@ class CardService:
         if failure:
             return self._finish(card_id, *failure)
 
+        tabs = sorted({worksheet, *(c["tab"] for c in (preview.get("cells") or {}).values() if c.get("tab"))})
         try:
-            with self.locks.hold(f"sheet:{spreadsheet_id}:{worksheet}"):
+            with ExitStack() as held:
+                for tab in tabs:  # always in the same order, so two entries never wait on each other
+                    held.enter_context(self.locks.hold(f"sheet:{spreadsheet_id}:{tab}"))
                 return self._apply_locked(card_id, inp, spreadsheet_id, worksheet, preview)
         except LockTimeout as exc:
             self._note_transient(card_id, str(exc))
@@ -554,9 +633,13 @@ class CardService:
             return self._finish(card_id, CardStatus.FAILED, "CELL_VALUE_INVALID", str(exc))
 
     def _apply_locked(self, card_id: int, inp: _Input, spreadsheet_id: str, worksheet: str, preview: dict) -> CardStatus:
-        grid = self.sheets.read_grid(spreadsheet_id, worksheet)
         previewed: dict[str, dict] = preview.get("cells") or {}
-        blocks = {kind: self._block(grid, inp.loader_number, kind) for kind in {c["block"] for c in previewed.values()}}
+        grids = {worksheet: self.sheets.read_grid(spreadsheet_id, worksheet)}
+        for seen in previewed.values():
+            if seen.get("tab") and seen["tab"] not in grids:
+                grids[seen["tab"]] = self.sheets.read_grid(spreadsheet_id, seen["tab"])
+        tab_of = {seen["block"]: seen.get("tab") or worksheet for seen in previewed.values()}
+        blocks = {kind: self._block(grids[tab], inp.loader_number, kind) for kind, tab in tab_of.items()}
         for kind, row in (preview.get("rows") or {}).items():
             if kind not in blocks:
                 continue
@@ -568,7 +651,7 @@ class CardService:
         current: dict[str, Any] = {}
         for ref, seen in previewed.items():
             block = blocks[seen["block"]]
-            if seen["key"] not in block.columns or block.ref(seen["key"], seen["row"]) != ref:
+            if seen["key"] not in block.columns or cell_key(block, seen["key"], seen["row"], worksheet) != ref:
                 return self._finish(card_id, CardStatus.CONFLICT, "COLUMNS_MOVED", f"'{block.region.title}' changed its columns; please send it again")
             current[ref] = cell_state(seen["kind"], block.grid.cell(seen["row"], block.columns[seen["key"]]), ref)
             if current[ref] not in (seen["before"], seen["after"]):
@@ -580,11 +663,13 @@ class CardService:
                 )
         # Cells already at their planned value (a re-run after a crash) are not written again, except
         # dates, whose display format is set together with the value.
-        writes = [
-            CellWrite(seen["row"], blocks[seen["block"]].columns[seen["key"]], seen["write"], date_format=seen.get("date_format"))
-            for ref, seen in previewed.items()
-            if current[ref] != seen["after"] or (seen["kind"] == "date" and seen["before"] != seen["after"])
-        ]
+        writes: dict[str, list[CellWrite]] = {}
+        for ref, seen in previewed.items():
+            if current[ref] != seen["after"] or (seen["kind"] == "date" and seen["before"] != seen["after"]):
+                column = blocks[seen["block"]].columns[seen["key"]]
+                writes.setdefault(seen.get("tab") or worksheet, []).append(
+                    CellWrite(seen["row"], column, seen["write"], date_format=seen.get("date_format"))
+                )
 
         with self.db.session() as session:
             card = CardRepository(session).get(card_id)
@@ -594,7 +679,8 @@ class CardService:
             card.status = CardStatus.APPLYING
             card.error_code = card.error_message = None
 
-        self.sheets.write_cells(spreadsheet_id, worksheet, writes, user_entered=True)
+        for tab in sorted(writes, key=lambda t: t != worksheet):  # the loader's own tab first
+            self.sheets.write_cells(spreadsheet_id, tab, writes[tab], user_entered=True)
 
         with self.db.session() as session:
             card = CardRepository(session).get(card_id)
@@ -609,11 +695,12 @@ class CardService:
                 loader_number=inp.loader_number,
                 spreadsheet_id=spreadsheet_id,
                 worksheet=worksheet,
+                other_tabs=preview.get("tabs") or None,
                 rows=preview.get("rows"),
                 old=card.previous_values,
                 new=card.updated_values,
             )
-        log.info("card entry written", extra={"card_id": card_id, "worksheet": worksheet, "cells": len(writes)})
+        log.info("card entry written", extra={"card_id": card_id, "worksheet": worksheet, "cells": sum(map(len, writes.values()))})
         return CardStatus.UPDATED
 
     def _finish(self, card_id: int, status: CardStatus, code: str, message: str) -> CardStatus:

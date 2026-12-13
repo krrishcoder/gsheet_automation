@@ -13,6 +13,9 @@ Short form (every code is optional; send what you have)::
 * ``H <litres> <HM>``: a diesel refill and the hour meter at the refill (one ``H`` per refill)
 * ``T <trips>`` (no shift digit): the day's total trips, for a loader kept as one row per day
   (``L08 10-11 H 120 5355.2 T 110``)
+* an operator code on a shift's line (``T1 37 O1 4268 C1 4272 SO``), or anywhere when the message
+  has only one shift: who ran that shift. The parser only collects the words; which of them are
+  operators is decided against the operator list.
 
 The older long form still works (``CARD L11`` / ``Date: 06-11-2026`` / ``1st: 36`` /
 ``HSD: 190 + 154.98``), and both can be mixed. As with reports nothing is guessed: any number
@@ -37,9 +40,9 @@ from app.services.report_parser import (
 
 CARD_FORMAT = (
     "L11 10-11\n"
-    "T1 37 O1 4268 C1 4272\n"
-    "T2 35 O2 4272 C2 4276.2\n"
-    "T3 40 O3 4276.2 C3 4280\n"
+    "T1 37 O1 4268 C1 4272 SO\n"
+    "T2 35 O2 4272 C2 4276.2 GU\n"
+    "T3 40 O3 4276.2 C3 4280 BI\n"
     "H 132.4 4276.2"
 )
 
@@ -82,6 +85,9 @@ _HSD_SPLIT_RE = re.compile(r"\+|&|(?<![a-z])and(?![a-z])|,[ \t]+", re.I)
 _HSD_UNIT_RE = re.compile(r"(?<=[\d\s])(?:ltrs?|litres?|liters?|l)\.?(?![a-z])", re.I)
 _NIL_RE = re.compile(r"^(?:nil+|null|none|na)$", re.I)
 _TOKENS_RE = (_SHIFT_RE, _CODE_RE, _TOTAL_TRIPS_RE, _REFILL_RE, _HSD_RE)
+# A word left over once every value was read: maybe an operator code (SO, SA2) or name (Sohel)
+_WORD_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2,}\d{0,2}(?![A-Za-z0-9])")
+_HEADER_WORDS = frozenset({"card", "loader", "ldr", "no", "date"})
 _LABEL = {1: "1st", 2: "2nd", 3: "3rd"}
 
 
@@ -106,6 +112,11 @@ class ParsedCard:
     closing: dict[int, Decimal] = field(default_factory=dict)  # shift -> closing hour meter
     refills: list[Refill] = field(default_factory=list)
     total_trips: int | None = None  # the day's trips, for a loader without shifts
+    operator_words: list[tuple[str, int | None]] = field(default_factory=list)  # (word, its shift or None)
+
+    @property
+    def shifts(self) -> set[int]:
+        return set(self.trips) | set(self.opening) | set(self.closing)
 
     @property
     def hsd_fills(self) -> list[Decimal]:
@@ -123,6 +134,7 @@ class _Body:
     def __init__(self, text: str) -> None:
         self.text = text
         self._read = bytearray(len(text))
+        self.shift_marks: list[tuple[int, int]] = []  # (position, shift) of every T1/O2/C3/"1st shift"
 
     def take(self, start: int, end: int) -> None:
         self._read[start:end] = b"\x01" * (end - start)
@@ -130,9 +142,25 @@ class _Body:
     def is_read(self, index: int) -> bool:
         return bool(self._read[index])
 
+    def _rest(self) -> str:
+        return "".join(" " if self._read[i] else ch for i, ch in enumerate(self.text))
+
     def unread_numbers(self) -> list[str]:
-        rest = "".join(" " if self._read[i] else ch for i, ch in enumerate(self.text))
-        return re.findall(r"\S*\d\S*", rest)
+        return [t for t in re.findall(r"\S*\d\S*", self._rest()) if not _WORD_RE.fullmatch(t.strip("'\"‘’“”`()"))]
+
+    def unread_words(self) -> list[tuple[str, int | None]]:
+        """Leftover words with the shift of their line: the nearest shift code before the word on
+        its line, else the first one after it; None when the line has none."""
+        words = []
+        for match in _WORD_RE.finditer(self._rest()):
+            start = self.text.rfind("\n", 0, match.start()) + 1
+            end = self.text.find("\n", match.start())
+            end = len(self.text) if end < 0 else end
+            line = [(pos, shift) for pos, shift in self.shift_marks if start <= pos < end]
+            before = [shift for pos, shift in line if pos < match.start()]
+            after = [shift for pos, shift in line if pos > match.start()]
+            words.append((match.group(0), before[-1] if before else after[0] if after else None))
+        return words
 
 
 def _header(text: str) -> str:
@@ -142,16 +170,23 @@ def _header(text: str) -> str:
     return first[: min(cut)] if cut else first
 
 
-def _header_leftovers(header: str) -> list[str]:
-    """Numbers in the first line other than the loader and the date."""
+def _header_rest(header: str) -> str:
+    """The first line without the loader and the date."""
     rest = _LOADER_RE.sub(" ", header, count=1)
     for _, pattern in _DATE_PATTERNS:
         if pattern.search(rest):
-            rest = pattern.sub(" ", rest, count=1)
-            break
-    else:
-        rest = _SHORT_DATE_RE.sub(" ", rest, count=1)
-    return re.findall(r"\S*\d\S*", rest)
+            return pattern.sub(" ", rest, count=1)
+    return _SHORT_DATE_RE.sub(" ", rest, count=1)
+
+
+def _header_leftovers(header: str) -> list[str]:
+    """Numbers in the first line other than the loader and the date."""
+    return [t for t in re.findall(r"\S*\d\S*", _header_rest(header)) if not _WORD_RE.fullmatch(t.strip("'\"‘’“”`()"))]
+
+
+def _header_words(header: str) -> list[tuple[str, int | None]]:
+    """Words in the first line besides loader, date and "CARD" ("L11 10-11 SO T1 37")."""
+    return [(w, None) for w in _WORD_RE.findall(_header_rest(header)) if w.lower() not in _HEADER_WORDS]
 
 
 def _short_date(candidate: str, today: date, errors: list[str]) -> date | None:
@@ -214,6 +249,7 @@ def _parse_shift_lines(body: _Body, trips: dict[int, int], errors: list[str]) ->
     for match in _SHIFT_RE.finditer(body.text):
         body.take(match.start(), match.end())
         shift = _SHIFT_TOKENS[match["ord"].lower()] if match["ord"] else int(match["num"])
+        body.shift_marks.append((match.start(), shift))
         label, value = _LABEL[shift], match["val"]
         if value is None:
             errors.append(f"{label} shift: no trips number after it (e.g. 'T{shift} 36')")
@@ -228,6 +264,7 @@ def _parse_codes(body: _Body, card: ParsedCard, errors: list[str]) -> None:
     for match in _CODE_RE.finditer(body.text):
         body.take(match.start(), match.end())
         code, shift, value = match["code"].upper(), int(match["shift"]), match["val"]
+        body.shift_marks.append((match.start(), shift))
         name = {"T": "trips", "O": "opening HM", "C": "closing HM"}[code]
         if value is None:
             errors.append(f"{code}{shift}: no number after it (e.g. '{code}{shift} {'36' if code == 'T' else '4268'}')")
@@ -324,6 +361,8 @@ def parse_card(raw_text: str, *, today: date) -> ParsedCard:
     _parse_total_trips(body, card, errors)
     _parse_refills(body, card.refills, errors)
     errors += [f"Could not read '{token}'" for token in _header_leftovers(header) + body.unread_numbers()]
+    only = next(iter(card.shifts)) if len(card.shifts) == 1 else None  # a lone operator word belongs to it
+    card.operator_words = [(w, shift or only) for w, shift in _header_words(header) + body.unread_words()]
     if not errors and not (card.trips or card.opening or card.closing or card.refills or card.total_trips is not None):
         errors.append("Nothing to save — add e.g. 'T1 36', 'O1 4268', 'C1 4276.2' or 'H 132.4 4276.2'")
     if entry_date and entry_date > today:

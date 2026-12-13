@@ -122,7 +122,7 @@ backend/
 │   ├── schemas/report.py, telegram.py, sheets.py
 │   └── core/config.py, security.py, logging.py
 ├── scripts/set_webhook.py          register / inspect / delete the webhook
-├── tests/                          293 tests, external APIs faked
+├── tests/                          308 tests, external APIs faked
 ├── deploy/Caddyfile                HTTPS reverse proxy (EC2)
 ├── Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```
@@ -322,6 +322,44 @@ T 110
 * In the boss summary this loader shows trips, quantity (its "Quantity" column), the per-trip avg
   (the month's HSD ÷ trips, and the latest day's "Per trip avg"), the latest AVG, and the two profits.
 
+### Operators: who ran each shift
+
+Add the operators once (admin). The code is the **first two letters** of the name; when two names
+start with the same letters both are numbered and the reply says so (Sachin `SA` → `SA1`, Saurabh
+`SA2`). A code can be chosen by writing it in capitals after the name.
+
+```
+/operator_add Sohel, Guddu, Bindesh, Shaimmi, Vishanu, Nandlal   ← one per comma or line
+/operator_add Shaimmi SH                                          ← a code of your own
+/operators                                                        ← codes (any reporter)
+/operator_remove SO                                               ← by code or name
+```
+
+In a card message write the code **at the end of the shift's line**; with only one shift in the
+message it may go anywhere (on its own line, in quotes, any case, or the full name):
+
+```
+L11 12-12
+T1 52 O1 4805.7 C1 4811.7 SO
+T2 48 O2 4811.7 C2 4817 GU
+H 139 4808.0
+```
+
+The bot writes the **full name** ("Sohel") into that day's row of the loader's **Operator** table, in
+the shift's column, so the sheet's own name-based formulas (working shifts, salary) count it.
+
+* The table is found by its **title** — "Loader 11 Operator Attance" / "… Operator Attendance" — with a
+  Date column and one column per shift (headers such as "1st Shift Trips" are fine). It may sit in the
+  loader's own tab or in a month tab for operators (`Operator Attance Dec 2026`, one table per loader).
+  Because the title decides, such a table is never mistaken for the Card Details block, and an operator
+  tab is never taken for the month's report tab.
+* A name already in the cell in another case ("sohel") counts as the same; a different name is shown as
+  a change and replaced only after Confirm. Both tabs are locked and re-checked before writing.
+* Refused, with nothing saved: an unknown code (`'XY' is not an operator code`), or an operator on its
+  own line when the message has several shifts. Words such as "Operator:", "hm", "ltr" are ignored.
+  Until the first operator is added, words in card messages are ignored as before.
+* `/check_sheet 11` shows where the Operator table is (`… in 'Operator Attance Dec 2026' · shifts → D, E, F`).
+
 ### Month summary for the boss (WhatsApp, one tap)
 
 After every sheet update (a confirmed report or card message) the bot sends the person who
@@ -369,6 +407,8 @@ Profit with GST: ₹139,201.66
 | `/my_loaders` | user | loaders you may report for |
 | `/summary [loader …] [year month]` | user | month summary with a "send on WhatsApp" button |
 | `/boss_add <number> [name]`, `/boss_remove <number>`, `/boss_list` | admin | WhatsApp numbers the summary button opens |
+| `/operator_add <name> [CODE], …`, `/operator_remove <code>` | admin | operators and their card-message codes |
+| `/operators` | user | operator codes |
 | `/summary_loaders [loader …\|all]` | admin | which loaders the boss summary covers |
 | `/card_format` | everyone | the short message for card trips, hour meter and diesel |
 | `/my_reports`, `/report <id>` | user | your recent reports, per-loader results |
@@ -540,19 +580,20 @@ with SQLite. To scale out, move to PostgreSQL (`DATABASE_URL=postgresql+psycopg:
 `users`, `loaders`, `user_loaders`, `loader_worksheets (loader, year, month) unique`,
 `trusted_chats`, `telegram_updates (update_id PK)`, `operational_reports (source_update_id unique)`,
 `loader_report_records (report, loader_number) unique — status, previous/updated values, error`,
-`shift_entries (loader, date, shift) unique`, `jobs`, `resource_locks`, `audit_logs`.
+`shift_entries (loader, date, shift) unique`, `card_entries`, `loader_spreadsheets (loader, start month) unique`,
+`operators (code unique)`, `summary_recipients`, `app_settings`, `jobs`, `resource_locks`, `audit_logs`.
 Tables are created at startup (`create_all`).
 
 ---
 
 ## 11. Testing
 
-`pytest` runs 293 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
+`pytest` runs 308 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
 dates, Nil, PC, duplicates), totals validation, header detection (single/two-tier/merged/moved
 columns/not row 1), date-row matching (serials and text), column mapping, averages and totals,
 preservation of other cells and formulas, worksheet routing, authorisation per loader, corrections
 under all three policies, cancel/expiry/double-confirm, partial failures, transient-error retries,
-crash recovery, concurrent updates of one row, a new spreadsheet per month, job claiming, webhook authentication and idempotency,
+crash recovery, concurrent updates of one row, a new spreadsheet per month, operator codes and the Operator table, job claiming, webhook authentication and idempotency,
 and the HTTP clients' retry/error mapping.
 
 To run the suite against PostgreSQL: `TEST_DATABASE_URL=postgresql://… pytest`

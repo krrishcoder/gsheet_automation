@@ -440,6 +440,7 @@ class CardEntry(Base):
     hsd_fills: Mapped[list[str]] = mapped_column(JSON, default=list)  # litres of every fill (decimal strings)
     hm_readings: Mapped[dict[str, Any] | None] = mapped_column(JSON)  # {"o1": "4268", "c1": "4276.2"}
     refills: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)  # [{"litres": "132.4", "hm": "4276.2"}]
+    operators: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)  # [{"shift": 1, "code": "SO", "name": "Sohel"}]
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     chat_id: Mapped[int] = mapped_column(BigInteger)
     source_message_id: Mapped[int | None] = mapped_column(BigInteger)
@@ -490,6 +491,19 @@ class AppSetting(Base):
     value: Mapped[str] = mapped_column(Text)
     updated_by: Mapped[int | None] = mapped_column(BigInteger)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+
+
+class Operator(Base):
+    """A loader operator. Card messages carry the short code (first two letters, numbered when two
+    names share them: SA1, SA2); the Operator attendance table gets the full name."""
+
+    __tablename__ = "operators"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    code: Mapped[str] = mapped_column(String(8), unique=True)  # upper case
+    added_by: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 
 
 # --- Infrastructure -------------------------------------------------------------------------
