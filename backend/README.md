@@ -122,7 +122,7 @@ backend/
 │   ├── schemas/report.py, telegram.py, sheets.py
 │   └── core/config.py, security.py, logging.py
 ├── scripts/set_webhook.py          register / inspect / delete the webhook
-├── tests/                          321 tests, external APIs faked
+├── tests/                          322 tests, external APIs faked
 ├── deploy/Caddyfile                HTTPS reverse proxy (EC2)
 ├── Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```
@@ -397,14 +397,16 @@ Profit with GST: ₹139,201.66
 * `/boss_add <WhatsApp number> [name]` (admin) makes the button open that person's chat directly
   ("📲 Send to Sharma ji on WhatsApp", one button per number); without a number the button lets
   you pick the chat. `/boss_list`, `/boss_remove <number>`. A 10-digit number gets +91.
-* `/summary [loader …] [year month]` sends the summary on demand (users: their own loaders).
+* `/summary [loader …] [month]` sends the summary on demand (users: their own loaders); the month
+  may be `nov`, `nov 2026` or `2026 11`.
 * `/summary_auto on|off` (admin) decides whether a summary follows every update; without it the
   `SUMMARY_AFTER_UPDATE` setting decides, and that is off by default.
 
 ### Operator summary for the boss
 
-`/operator_summary [month]` (admin; `nov`, `nov 2026`, or nothing for this month) reads the month's
-operator tab and sends each operator's figures with the same WhatsApp button:
+`/summary operator [month]` — or `/operator_summary [month]` — (admin; `nov`, `nov 2026`, or nothing
+for this month) reads the month's operator tab and sends every operator who worked that month, with
+the same WhatsApp button:
 
 ```
 👷 Operator summary — December 2026
@@ -429,9 +431,9 @@ Total: 8 shifts · ₹5,161
 |---|---|---|
 | `/start`, `/help` | everyone | your Telegram ID, role and commands |
 | `/my_loaders` | user | loaders you may report for |
-| `/summary [loader …] [year month]` | user | month summary with a "send on WhatsApp" button |
+| `/summary [loader …] [month]` | user | month summary with a "send on WhatsApp" button |
 | `/summary_auto [on\|off]` | admin | a summary after every update, or only on `/summary` (default) |
-| `/operator_summary [month]` | admin | each operator's shifts, trips and salary, with a WhatsApp button |
+| `/summary operator [month]`, `/operator_summary [month]` | admin | each operator's shifts, trips and salary, with a WhatsApp button |
 | `/boss_add <number> [name]`, `/boss_remove <number>`, `/boss_list` | admin | WhatsApp numbers the summary button opens |
 | `/operator_add <name> [CODE], …`, `/operator_remove <code>` | admin | operators and their card-message codes |
 | `/operators` | user | operator codes |
@@ -614,7 +616,7 @@ Tables are created at startup (`create_all`).
 
 ## 11. Testing
 
-`pytest` runs 321 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
+`pytest` runs 322 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
 dates, Nil, PC, duplicates), totals validation, header detection (single/two-tier/merged/moved
 columns/not row 1), date-row matching (serials and text), column mapping, averages and totals,
 preservation of other cells and formulas, worksheet routing, authorisation per loader, corrections

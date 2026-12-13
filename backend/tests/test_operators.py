@@ -242,6 +242,11 @@ def test_operator_summary_from_the_sheets_dashboard(bot, container):
         "Total: 8 shifts · ₹5,333"
     )
     assert "requires administrator" in bot.send("/operator_summary", user_id=USER_ID)["text"]
+    # the same from /summary, as the boss's team types it
+    assert button_urls(bot.send("/summary operator", user_id=ADMIN_ID)) == [url]
+    assert button_urls(bot.send("/summary Operators nov 2026", user_id=ADMIN_ID)) == [url]
+    bot.send(f"/grant_loader {USER_ID} 11", user_id=ADMIN_ID)
+    assert "only administrators" in bot.send("/summary operator", user_id=USER_ID)["text"]
 
 
 def test_operator_summary_counts_shifts_when_there_is_no_dashboard(bot, container):
@@ -254,6 +259,13 @@ def test_operator_summary_counts_shifts_when_there_is_no_dashboard(bot, containe
     text = sent_text(button_urls(bot.send("/operator_summary nov", user_id=ADMIN_ID))[0])
     assert "Sohel: 3 shifts (L11 1, L12 2)\nGuddu: 1 shift (L11 1)\n\nTotal: 4 shifts" in text
     assert "no Operator Name dashboard" in text
+
+
+def test_summary_takes_a_month_name(bot, container):
+    setup_shared(container, bot)
+    assert bot.send("/summary 11 nov", user_id=ADMIN_ID)["text"].startswith("📊")
+    text = bot.send("/summary 11 sohel", user_id=ADMIN_ID)["text"]
+    assert "'sohel' is not a month" in text and "/summary operator [month]" in text
 
 
 def test_operator_summary_without_an_operator_tab(bot, container):

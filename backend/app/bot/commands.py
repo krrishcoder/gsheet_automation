@@ -6,7 +6,7 @@ import logging
 import re
 import shlex
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.bot.card_handler import CARD_FORMAT_HELP
 from app.bot.summary_handler import (
@@ -392,7 +392,7 @@ def _set_sheet_args(args: list[str], today) -> tuple[list[int], tuple[int, int] 
     return sorted(set(numbers)), (year, month), url
 
 
-def _summary_month(args: list[str], today) -> tuple[int, int]:
+def _summary_month(args: list[str], today, *, example: str = "/summary operator nov 2026") -> tuple[int, int]:
     """"nov", "nov 2026", "2026 11", "11 2026" or nothing (this month). A month without a year is
     the latest such month up to now ("nov" in January is last November)."""
     month = year = None
@@ -405,10 +405,10 @@ def _summary_month(args: list[str], today) -> tuple[int, int]:
         elif parse_month(token):
             month = parse_month(token)
         else:
-            raise UsageError(f"'{token}' is not a month — e.g. /operator_summary nov 2026")
+            raise UsageError(f"'{token}' is not a month — e.g. {example}")
     if month is None:
         if year is not None:
-            raise UsageError("Which month? e.g. /operator_summary nov 2026")
+            raise UsageError(f"Which month? e.g. {example}")
         return today.year, today.month
     if year is None:
         year = today.year if month <= today.month else today.year - 1
@@ -799,13 +799,20 @@ def cmd_list_groups(ctx: CommandContext) -> str:
 # --- Month summary for the boss ------------------------------------------------------------------
 
 
-@command("summary", "/summary [loader …] [year month]", "Month summary with a 'send on WhatsApp' button")
+_OPERATOR_WORDS = frozenset({"operator", "operators", "operater", "operaters", "op", "ops", "opr", "oprator"})
+
+
+@command("summary", "/summary [loader …] [month] · /summary operator [month]", "Month summary with a 'send on WhatsApp' button")
 def cmd_summary(ctx: CommandContext):
+    if ctx.args and ctx.args[0].lower() in _OPERATOR_WORDS:
+        if not ctx.is_admin:
+            return "⛔ The operator summary shows salaries, so only administrators can ask for it."
+        return cmd_operator_summary(replace(ctx, args=ctx.args[1:]))
     numbers, rest = [], list(ctx.args)
     while rest and re.fullmatch(r"\d{1,3}", rest[0]):
         numbers.append(parse_loader_number(rest.pop(0)))
     today = ctx.container.today()
-    year, month = _year_month(rest, 0) if rest else (today.year, today.month)
+    year, month = _summary_month(rest, today, example="/summary 11 nov 2026")
     with ctx.container.db.session() as session:
         if ctx.is_admin:
             allowed = [l.loader_number for l in LoaderRepository(session).list_all() if l.is_active]
