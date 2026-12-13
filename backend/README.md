@@ -122,7 +122,7 @@ backend/
 │   ├── schemas/report.py, telegram.py, sheets.py
 │   └── core/config.py, security.py, logging.py
 ├── scripts/set_webhook.py          register / inspect / delete the webhook
-├── tests/                          308 tests, external APIs faked
+├── tests/                          321 tests, external APIs faked
 ├── deploy/Caddyfile                HTTPS reverse proxy (EC2)
 ├── Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```
@@ -362,9 +362,10 @@ the shift's column, so the sheet's own name-based formulas (working shifts, sala
 
 ### Month summary for the boss (WhatsApp, one tap)
 
-After every sheet update (a confirmed report or card message) the bot sends the person who
-updated it a **month summary** with a button. Tapping the button opens WhatsApp with the summary
-already typed to the boss; pressing **Send** sends it from your own number. (A fully automatic
+`/summary` sends a **month summary** with a button. Tapping the button opens WhatsApp with the
+summary already typed to the boss; pressing **Send** sends it from your own number. It comes only
+when asked; `/summary_auto on` (admin) sends one after every sheet update (a confirmed report or
+card message) as well, `/summary_auto off` stops that again. (A fully automatic
 send needs the WhatsApp Business API; iPhones cannot send SMS by themselves.)
 
 ```
@@ -397,7 +398,30 @@ Profit with GST: ₹139,201.66
   ("📲 Send to Sharma ji on WhatsApp", one button per number); without a number the button lets
   you pick the chat. `/boss_list`, `/boss_remove <number>`. A 10-digit number gets +91.
 * `/summary [loader …] [year month]` sends the summary on demand (users: their own loaders).
-* `SUMMARY_AFTER_UPDATE=false` turns the automatic summary off.
+* `/summary_auto on|off` (admin) decides whether a summary follows every update; without it the
+  `SUMMARY_AFTER_UPDATE` setting decides, and that is off by default.
+
+### Operator summary for the boss
+
+`/operator_summary [month]` (admin; `nov`, `nov 2026`, or nothing for this month) reads the month's
+operator tab and sends each operator's figures with the same WhatsApp button:
+
+```
+👷 Operator summary — December 2026
+Monthly Base Salary ₹20,000 · Month Days 31 · Per-Shift Rate ₹645
+
+Sohel: 5 shifts · 82 trips · avg 34.08 · speed 8.76 · ₹3,226
+Guddu: 2 shifts · 82 trips · avg 32.35 · speed 8.00 · ₹1,290
+Shaimmi: 1 shift · ₹645
+
+Total: 8 shifts · ₹5,161
+```
+
+* The figures are the sheet's own **Operator Name | Working Shifts | Total Trips | Loading Avg |
+  Avg Speed | Salary** dashboard, as the sheet shows them, so the summary always agrees with the
+  sheet; the salary basis comes from the row above it. Zero trips/avg/speed (no trips yet) are left out.
+* A tab without that dashboard still gets the shifts counted from the attendance tables:
+  `Sohel: 3 shifts (L11 1, L12 2)`.
 
 ### Commands
 
@@ -406,6 +430,8 @@ Profit with GST: ₹139,201.66
 | `/start`, `/help` | everyone | your Telegram ID, role and commands |
 | `/my_loaders` | user | loaders you may report for |
 | `/summary [loader …] [year month]` | user | month summary with a "send on WhatsApp" button |
+| `/summary_auto [on\|off]` | admin | a summary after every update, or only on `/summary` (default) |
+| `/operator_summary [month]` | admin | each operator's shifts, trips and salary, with a WhatsApp button |
 | `/boss_add <number> [name]`, `/boss_remove <number>`, `/boss_list` | admin | WhatsApp numbers the summary button opens |
 | `/operator_add <name> [CODE], …`, `/operator_remove <code>` | admin | operators and their card-message codes |
 | `/operators` | user | operator codes |
@@ -588,12 +614,12 @@ Tables are created at startup (`create_all`).
 
 ## 11. Testing
 
-`pytest` runs 308 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
+`pytest` runs 321 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
 dates, Nil, PC, duplicates), totals validation, header detection (single/two-tier/merged/moved
 columns/not row 1), date-row matching (serials and text), column mapping, averages and totals,
 preservation of other cells and formulas, worksheet routing, authorisation per loader, corrections
 under all three policies, cancel/expiry/double-confirm, partial failures, transient-error retries,
-crash recovery, concurrent updates of one row, a new spreadsheet per month, operator codes and the Operator table, job claiming, webhook authentication and idempotency,
+crash recovery, concurrent updates of one row, a new spreadsheet per month, operator codes, the Operator table and the operator summary, summaries only on request, job claiming, webhook authentication and idempotency,
 and the HTTP clients' retry/error mapping.
 
 To run the suite against PostgreSQL: `TEST_DATABASE_URL=postgresql://… pytest`

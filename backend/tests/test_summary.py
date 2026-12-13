@@ -99,9 +99,36 @@ def test_summary_command(boss_bot):
     assert "no access" in bot.send("/summary 11", user_id=USER_ID)["text"]
 
 
-def test_nothing_is_summarised_when_turned_off(make_container):
-    container = make_container()  # summary_after_update off
+def test_summary_only_on_request_by_default(make_container):
+    """Off unless switched on: the boss gets a summary when someone asks for one."""
+    container = make_container()
     assert not container.settings.summary_after_update
+    container.today = lambda: D10
+    ws, _ = combined_tab("side", title="Loader Report nov 2026")
+    container.sheets.add_spreadsheet(SHARED_ID, title="CHP loaders")
+    container.sheets.add_worksheet(SHARED_ID, ws)
+    bot = Bot(container)
+    bot.send(f"/set_sheet 1 5 11 {SHARED_URL}", user_id=ADMIN_ID)
+    assert "only when you ask" in bot.send("/summary_auto", user_id=ADMIN_ID)["text"]
+    bot.confirm(bot.send(SAMPLE_REPORT, user_id=ADMIN_ID), user_id=ADMIN_ID)
+    assert bot.telegram.sent[-1]["text"].startswith("✅ SUCCESS")  # no summary after it
+    assert "📊" not in "".join(m["text"] for m in bot.telegram.sent)
+
+    assert "every update" in bot.send("/summary_auto on", user_id=ADMIN_ID)["text"]
+    bot.confirm(bot.send(SAMPLE_REPORT.replace("1st Shift", "2nd Shift"), user_id=ADMIN_ID), user_id=ADMIN_ID)
+    assert bot.telegram.sent[-1]["text"].startswith("📊 <b>Month summary</b>")
+    bot.send("/boss_add 9876543210 Boss", user_id=ADMIN_ID)
+    assert "Sent after every sheet update: on (/summary_auto)" in bot.send("/boss_list", user_id=ADMIN_ID)["text"]
+    assert "⛔" in bot.send("/summary_auto off", user_id=USER_ID)["text"]  # admins only
+
+
+def test_switching_off_overrides_the_environment(boss_bot):
+    bot = boss_bot  # SUMMARY_AFTER_UPDATE=true
+    assert "only when you ask" in bot.send("/summary_auto off", user_id=ADMIN_ID)["text"]
+    bot.confirm(bot.send(SAMPLE_REPORT, user_id=ADMIN_ID), user_id=ADMIN_ID)
+    assert bot.telegram.sent[-1]["text"].startswith("✅ SUCCESS")
+    assert bot.send("/summary 11", user_id=ADMIN_ID)["text"].startswith("📊")  # still there on request
+    assert "Write on or off" in bot.send("/summary_auto maybe", user_id=ADMIN_ID)["text"]
 
 
 @pytest.mark.parametrize(

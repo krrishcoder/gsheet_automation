@@ -6,11 +6,13 @@ import pytest
 from sqlalchemy import select
 
 from app.database.models import CardEntry, CardStatus, Operator
+from app.bot.commands import UsageError, _summary_month
 from app.services.operator_service import OperatorError, OperatorService
 from app.services.worksheet_service import resolve_worksheet
 from tests.conftest import ADMIN_ID, USER_ID, add_loader
 from tests.fakes import FakeWorksheet, add_operator_block
 from tests.test_cards import SHARED_ID, card, send_and_confirm, setup_shared
+from tests.test_summary import button_urls, sent_text
 
 D9 = date(2026, 11, 9)
 CARD_ROW = 51  # 09-11 in the card block
@@ -204,3 +206,73 @@ def test_check_sheet_shows_the_operator_table(bot, container):
     operator_tab(container)
     text = bot.send("/check_sheet 11", user_id=ADMIN_ID)["text"]
     assert "Operator table: 'Loader 11 Operator Attance'" in text and "in 'Operator Attance Nov 2026' · shifts → D, E, F" in text
+
+
+# --- Operator summary ------------------------------------------------------------------------------
+
+
+def add_dashboard(ws, rows, *, col=13):
+    """The sheet's own dashboard (as in 'Operator Attance Dec 2026', M2:R10): salary basis, then a
+    row per operator filled by formulas, shown formatted ("₹3,226")."""
+    ws.set((2, col), "Operator Salary Calculator & Performance Dashboard")
+    for i, (label, value, shown) in enumerate([("Monthly Base Salary", 20000, "₹20,000"), ("Month Days", 30, "30"), ("Per-Shift Rate", 666.6667, "₹667")]):
+        ws.set((3, col + 2 * i), label)
+        ws.set((3, col + 2 * i + 1), value, formatted=shown)
+    for i, label in enumerate(["Operator Name", "Working Shifts", "Total Trips", "Loading Avg", "Avg Speed", "Salary"]):
+        ws.set((4, col + i), label)
+    for r, (name, shifts, trips, avg, speed, salary) in enumerate(rows, start=5):
+        ws.set((r, col), name, formula="=UNIQUE(…)")
+        for i, (value, shown) in enumerate([(shifts, str(shifts)), (trips, str(trips)), (avg, f"{avg:.2f}"), (speed, f"{speed:.2f}"), (salary, f"₹{salary:,.0f}")], start=1):
+            ws.set((r, col + i), value, formatted=shown, formula="=SUMPRODUCT(…)")
+
+
+def test_operator_summary_from_the_sheets_dashboard(bot, container):
+    setup_shared(container, bot)
+    op_ws, _ = operator_tab(container)
+    add_dashboard(op_ws, [("Sohel", 5, 82, 34.075, 8.75625, 3333.3335), ("Guddu", 2, 82, 32.35, 8, 1333.3334), ("Shaimmi", 1, 0, 0, 0, 666.6667)])
+    reply = bot.send("/operator_summary", user_id=ADMIN_ID)  # this month: November (today 09-11)
+    assert reply["text"].startswith("👷 <b>Operator summary</b>")
+    (url,) = button_urls(reply)
+    assert sent_text(url) == (
+        "👷 Operator summary — November 2026\n"
+        "Monthly Base Salary ₹20,000 · Month Days 30 · Per-Shift Rate ₹667\n\n"
+        "Sohel: 5 shifts · 82 trips · avg 34.08 · speed 8.76 · ₹3,333\n"
+        "Guddu: 2 shifts · 82 trips · avg 32.35 · speed 8.00 · ₹1,333\n"
+        "Shaimmi: 1 shift · ₹667\n\n"  # no trips yet: no zero averages
+        "Total: 8 shifts · ₹5,333"
+    )
+    assert "requires administrator" in bot.send("/operator_summary", user_id=USER_ID)["text"]
+
+
+def test_operator_summary_counts_shifts_when_there_is_no_dashboard(bot, container):
+    setup_shared(container, bot)
+    op_ws, rows = operator_tab(container)
+    op_ws.set(f"D{rows[date(2026, 11, 1)]}", "sohel")
+    op_ws.set(f"F{rows[date(2026, 11, 2)]}", "Guddu")
+    op_ws.set(f"J{rows[date(2026, 11, 1)]}", "Sohel ")  # Loader 12's 2nd shift, same man
+    op_ws.set(f"K{rows[date(2026, 11, 3)]}", "Sohel")
+    text = sent_text(button_urls(bot.send("/operator_summary nov", user_id=ADMIN_ID))[0])
+    assert "Sohel: 3 shifts (L11 1, L12 2)\nGuddu: 1 shift (L11 1)\n\nTotal: 4 shifts" in text
+    assert "no Operator Name dashboard" in text
+
+
+def test_operator_summary_without_an_operator_tab(bot, container):
+    setup_shared(container, bot)
+    text = bot.send("/operator_summary 2026 11", user_id=ADMIN_ID)["text"]
+    assert "No operator entries yet" in text and "No operator tab for November 2026" in text
+
+
+@pytest.mark.parametrize(
+    "args, month",
+    [([], (2026, 12)), (["nov"], (2026, 11)), (["dec"], (2026, 12)), (["jan"], (2026, 1)), (["nov", "2025"], (2025, 11)),
+     (["2026", "11"], (2026, 11)), (["11-2026"], (2026, 11)), (["November", "2026"], (2026, 11))],
+)
+def test_operator_summary_month(args, month):
+    assert _summary_month(args, date(2026, 12, 13)) == month
+
+
+def test_operator_summary_month_mistakes():
+    with pytest.raises(UsageError, match="Which month"):
+        _summary_month(["2026"], date(2026, 12, 13))
+    with pytest.raises(UsageError, match="not a month"):
+        _summary_month(["sohel"], date(2026, 12, 13))

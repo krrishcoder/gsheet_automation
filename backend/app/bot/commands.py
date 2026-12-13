@@ -9,7 +9,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from app.bot.card_handler import CARD_FORMAT_HELP
-from app.bot.summary_handler import SUMMARY_LOADERS, summary_loaders, summary_message
+from app.bot.summary_handler import (
+    SUMMARY_AUTO,
+    SUMMARY_LOADERS,
+    operator_summary_message,
+    summary_auto,
+    summary_loaders,
+    summary_message,
+)
 from app.bot.confirmation_handler import approve_correction, reject_correction
 from app.bot.formatting import fmt_date, h, loader_label, render_report_brief, render_result
 from app.container import AppContainer
@@ -383,6 +390,31 @@ def _set_sheet_args(args: list[str], today) -> tuple[list[int], tuple[int, int] 
     if not 2000 <= year <= 2100:
         raise UsageError(f"Invalid year {year}")
     return sorted(set(numbers)), (year, month), url
+
+
+def _summary_month(args: list[str], today) -> tuple[int, int]:
+    """"nov", "nov 2026", "2026 11", "11 2026" or nothing (this month). A month without a year is
+    the latest such month up to now ("nov" in January is last November)."""
+    month = year = None
+    for token in (a.lower().strip(",") for a in args):
+        glued = _MONTH_YEAR_RE.fullmatch(token) or _YEAR_MONTH_RE.fullmatch(token)
+        if glued and parse_month(glued["m"]):
+            month, year = parse_month(glued["m"]), int(glued["y"])
+        elif re.fullmatch(r"\d{4}", token):
+            year = int(token)
+        elif parse_month(token):
+            month = parse_month(token)
+        else:
+            raise UsageError(f"'{token}' is not a month — e.g. /operator_summary nov 2026")
+    if month is None:
+        if year is not None:
+            raise UsageError("Which month? e.g. /operator_summary nov 2026")
+        return today.year, today.month
+    if year is None:
+        year = today.year if month <= today.month else today.year - 1
+    if not 2000 <= year <= 2100:
+        raise UsageError(f"Invalid year {year}")
+    return year, month
 
 
 def _start_month(info, number: int, today, *, new: bool) -> tuple[int, int]:
@@ -826,6 +858,31 @@ def cmd_summary_loaders(ctx: CommandContext) -> str:
     return f"The boss summary covers only <b>{names}</b>. Other loaders' updates send no summary. All again: <code>/summary_loaders all</code>"
 
 
+@command("operator_summary", "/operator_summary [month year]", "Each operator's shifts, trips and salary for the month", admin_only=True)
+def cmd_operator_summary(ctx: CommandContext):
+    today = ctx.container.today()
+    year, month = _summary_month(ctx.args, today)
+    try:
+        return operator_summary_message(ctx.container, year, month)
+    except SheetsError as exc:
+        return f"⚠️ {h(exc.message)}"
+
+
+@command("summary_auto", "/summary_auto [on|off]", "Send the month summary after every update, or only on /summary", admin_only=True)
+def cmd_summary_auto(ctx: CommandContext) -> str:
+    with ctx.container.db.session() as session:
+        if ctx.args:
+            choice = ctx.args[0].lower()
+            if choice not in ("on", "off"):
+                raise UsageError("Write on or off")
+            SettingRepository(session).set(SUMMARY_AUTO, choice, actor=ctx.actor_id)
+            audit(session, "summary_auto_set", actor=ctx.actor_id, value=choice)
+        on = summary_auto(session, ctx.container)
+    if on:
+        return "🔔 A month summary is sent after <b>every update</b>. Only on request: <code>/summary_auto off</code>"
+    return "🔕 The month summary is sent <b>only when you ask</b>: <code>/summary</code>. After every update: <code>/summary_auto on</code>"
+
+
 @command("boss_add", "/boss_add <WhatsApp number> [name]", "Add a WhatsApp number for the summary button", admin_only=True)
 def cmd_boss_add(ctx: CommandContext) -> str:
     phone, rest = _phone_and_rest(ctx.args)
@@ -859,13 +916,13 @@ def cmd_boss_list(ctx: CommandContext) -> str:
         recipients = SummaryRecipientRepository(session).list_all()
         if not recipients:
             return "No WhatsApp numbers yet — the summary gets a plain 'Share on WhatsApp' button. Add one: /boss_add &lt;number&gt; &lt;name&gt;"
-        auto = "on" if ctx.container.settings.summary_after_update else "off (SUMMARY_AFTER_UPDATE=false)"
+        auto = "on" if summary_auto(session, ctx.container) else "off, only on /summary"
         chosen = summary_loaders(session)
         covers = "every loader" if chosen is None else ", ".join(f"Loader {n:02d}" for n in sorted(chosen))
         return (
             "<b>Summary goes to</b>\n"
             + "\n".join(f"• {h(r.name or '')} <code>+{r.phone}</code>" for r in recipients)
-            + f"\n\nCovers: {covers} (/summary_loaders)\nSent after every sheet update: {auto}"
+            + f"\n\nCovers: {covers} (/summary_loaders)\nSent after every sheet update: {auto} (/summary_auto)"
         )
 
 

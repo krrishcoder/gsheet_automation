@@ -1,5 +1,6 @@
-"""The month summary for the boss: built from the sheet after an update, sent to the person who
-updated it with a button that opens WhatsApp with the summary typed (one tap, then Send)."""
+"""Summaries for the boss, built from the sheet, with a button that opens WhatsApp with the summary
+typed (one tap, then Send): the month summary (on /summary, or after every update when an admin
+turns that on with /summary_auto on) and the operator summary (/operator_summary)."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from app.database.repositories import SettingRepository, SummaryRecipientReposit
 from app.schemas.report import SHIFT_LABELS
 from app.services.google_sheets_service import SheetsError
 from app.services.retry import backoff_delay
+from app.services.operator_summary import render_operator_summary
 from app.services.summary_service import render_summary, whatsapp_link
 from app.worker.job_queue import ClaimedJob, JobType, RetryJob, enqueue
 
@@ -21,6 +23,13 @@ log = logging.getLogger(__name__)
 
 
 SUMMARY_LOADERS = "summary_loaders"  # app setting: comma-separated loader numbers; unset = every loader
+SUMMARY_AUTO = "summary_auto"  # app setting: "on" / "off"; unset = SUMMARY_AFTER_UPDATE (off)
+
+
+def summary_auto(session: Session, container: AppContainer) -> bool:
+    """Whether a summary follows every update (otherwise only /summary sends one)."""
+    value = SettingRepository(session).get(SUMMARY_AUTO)
+    return container.settings.summary_after_update if value is None else value == "on"
 
 
 def summary_loaders(session: Session) -> set[int] | None:
@@ -36,16 +45,28 @@ def summary_message(container: AppContainer, loaders: list[int], year: int, mont
     if not summaries:
         return None
     text = render_summary(summaries, note=note)
+    buttons, hint = whatsapp_buttons(container, text)
+    body = f"📊 <b>Month summary</b> — tap the button, then Send in WhatsApp.\n\n{h(text)}{hint}"
+    return body, {"inline_keyboard": buttons}
+
+
+def operator_summary_message(container: AppContainer, year: int, month: int):
+    """(Telegram text, reply markup) for the operator summary. Raises SheetsError when Google
+    Sheets is temporarily unavailable."""
+    text = render_operator_summary(container.operator_summaries.build(year, month))
+    buttons, hint = whatsapp_buttons(container, text)
+    body = f"👷 <b>Operator summary</b> — tap the button, then Send in WhatsApp.\n\n{h(text)}{hint}"
+    return body, {"inline_keyboard": buttons}
+
+
+def whatsapp_buttons(container: AppContainer, text: str) -> tuple[list[list[dict]], str]:
+    """A "send on WhatsApp" button per /boss_add number (or one to pick the chat), and a hint."""
     with container.db.session() as session:
         recipients = [(r.name, r.phone) for r in SummaryRecipientRepository(session).list_all()]
     if recipients:
-        buttons = [[{"text": f"📲 Send to {name or '+' + phone} on WhatsApp", "url": whatsapp_link(text, phone)}] for name, phone in recipients]
-        hint = ""
-    else:
-        buttons = [[{"text": "📲 Share on WhatsApp", "url": whatsapp_link(text)}]]
-        hint = "\n\n<i>Admin: /boss_add &lt;WhatsApp number&gt; &lt;name&gt; to open the boss's chat directly.</i>"
-    body = f"📊 <b>Month summary</b> — tap the button, then Send in WhatsApp.\n\n{h(text)}{hint}"
-    return body, {"inline_keyboard": buttons}
+        return [[{"text": f"📲 Send to {name or '+' + phone} on WhatsApp", "url": whatsapp_link(text, phone)}] for name, phone in recipients], ""
+    hint = "\n\n<i>Admin: /boss_add &lt;WhatsApp number&gt; &lt;name&gt; to open the boss's chat directly.</i>"
+    return [[{"text": "📲 Share on WhatsApp", "url": whatsapp_link(text)}]], hint
 
 
 def queue_summary(
@@ -58,7 +79,7 @@ def queue_summary(
     day: date,
     note: str,
 ) -> None:
-    if not container.settings.summary_after_update:
+    if not summary_auto(session, container):
         return
     chosen = summary_loaders(session)
     if chosen is not None:

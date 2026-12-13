@@ -117,6 +117,16 @@ def operator_tabs(titles: list[str], *, loader_number: int, year: int, month: in
     return found
 
 
+def month_operator_tabs(titles: list[str], *, year: int, month: int) -> list[str]:
+    """Every operator attendance tab for the month, whichever loader it is for."""
+    found = []
+    for title in titles:
+        _, years, months = _title_tokens(title)
+        if is_operator_tab(title) and years == {year} and months == {month}:
+            found.append(title)
+    return found
+
+
 def tab_months(titles: list[str], loader_number: int) -> set[tuple[int, int]]:
     """(year, month) of every tab that could hold this loader: named for it, or a month tab for all."""
     found = set()
