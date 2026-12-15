@@ -122,7 +122,7 @@ backend/
 │   ├── schemas/report.py, telegram.py, sheets.py
 │   └── core/config.py, security.py, logging.py
 ├── scripts/set_webhook.py          register / inspect / delete the webhook
-├── tests/                          322 tests, external APIs faked
+├── tests/                          330 tests, external APIs faked
 ├── deploy/Caddyfile                HTTPS reverse proxy (EC2)
 ├── Dockerfile, docker-compose.yml, .env.example, requirements*.txt
 ```
@@ -284,7 +284,7 @@ H 132.4 4276.2
 |---|---|---|
 | `L11 10-11` | first line: loader and date (year optional) | — |
 | `T1` `T2` `T3` | trips of the 1st / 2nd / 3rd shift | *Loader 11 Card Details* → 1st/2nd/3rd Shift Trips |
-| `O1`…`O3`, `C1`…`C3` | opening / closing hour meter of the shift | *Loader 11 Opening and Closing* → Nth shift Opening / Closing HM |
+| `O1`…`O3`, `C1`…`C3` | opening / closing hour meter of the shift; `O` / `C` without the number take the shift of the line's `T` (`T1 47 O 4847.8 C 4854.2` is the 1st shift) or the message's only shift | *Loader 11 Opening and Closing* → Nth shift Opening / Closing HM |
 | `H litres HM` | a diesel refill and the HM at the refill (one `H` per refill) | *Loader 11 hsd avg* → a new row: Date (written by the bot as a real date, `dd-mm-yyyy`), hsd, hm, and avg `=hsd/(hm − previous hm)`; the litres are also added to *Card Details* → HSD Fuel (L) |
 
 * **Send only what you have**: any codes, in any order, on one or more lines
@@ -336,7 +336,9 @@ start with the same letters both are numbered and the reply says so (Sachin `SA`
 ```
 
 In a card message write the code **at the end of the shift's line**; with only one shift in the
-message it may go anywhere (on its own line, in quotes, any case, or the full name):
+message it may go anywhere (on its own line, in quotes, any case, the full name, or the start of
+the name — three letters or more, `Vish` for Vishanu; if two names start that way the bot asks for
+the code):
 
 ```
 L11 12-12
@@ -616,7 +618,7 @@ Tables are created at startup (`create_all`).
 
 ## 11. Testing
 
-`pytest` runs 322 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
+`pytest` runs 330 tests with fake Telegram and in-memory Google Sheets: parser variants (shifts,
 dates, Nil, PC, duplicates), totals validation, header detection (single/two-tier/merged/moved
 columns/not row 1), date-row matching (serials and text), column mapping, averages and totals,
 preservation of other cells and formulas, worksheet routing, authorisation per loader, corrections

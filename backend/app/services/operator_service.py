@@ -68,6 +68,17 @@ class OperatorService:
                 return op
         return None
 
+    @staticmethod
+    def match(token: str, operators: list[Operator], *, prefixes: bool = True) -> list[Operator]:
+        """Operators a card-message word means: its code or full name (any case); else, for three
+        letters or more, the operators with a name (or a word of it) starting so: "Vish" → Vishanu.
+        Several matches mean the word is ambiguous."""
+        exact = [o for o in operators if o.code == token.upper() or o.name.casefold() == token.casefold()]
+        if exact or not prefixes or len(token) < 3 or not token.isalpha():
+            return exact
+        low = token.casefold()
+        return [o for o in operators if any(word.casefold().startswith(low) for word in o.name.split())]
+
     def add(self, name: str, *, code: str | None = None, actor: int | None) -> Added:
         name = clean_name(name)
         if not name:
@@ -116,17 +127,21 @@ class OperatorService:
         audit(self.session, "operator_removed", actor=actor, entity_type="operator", entity_id=op.code, name=op.name)
         return op
 
-    def resolve(self, tokens: list[str]) -> tuple[dict[str, Operator], list[str]]:
-        """Card-message words -> operators. Returns ({word: operator}, unknown words). Filler words
-        are ignored unless they are an operator's code or name; with no operators set up, every
-        word is ignored (as before operators existed)."""
+    def resolve(self, tokens: list[str]) -> tuple[dict[str, Operator], list[str], dict[str, list[Operator]]]:
+        """Card-message words -> operators. Returns ({word: operator}, unknown words, {word: the
+        operators it could be}). Filler words are ignored unless they are an operator's code or
+        name ("nil" is never the start of "Nilesh"); with no operators set up, every word is ignored
+        (as before operators existed)."""
         operators = self.list_all()
         found: dict[str, Operator] = {}
         unknown: list[str] = []
+        ambiguous: dict[str, list[Operator]] = {}
         for token in tokens:
-            op = next((o for o in operators if o.code == token.upper() or o.name.casefold() == token.casefold()), None)
-            if op is not None:
-                found[token] = op
+            matches = self.match(token, operators, prefixes=token.lower() not in FILLER_WORDS)
+            if len(matches) == 1:
+                found[token] = matches[0]
+            elif matches:
+                ambiguous[token] = matches
             elif operators and token.lower() not in FILLER_WORDS:
                 unknown.append(token)
-        return found, unknown
+        return found, unknown, ambiguous

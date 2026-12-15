@@ -36,6 +36,12 @@ def test_full_day_in_short_codes():
         ("*L11 10-11*\nt1:37\no1-4268\nc1 4276.2\nh 132.4 L @ 4276.2", {1: 37}, {1: "4268"}, {1: "4276.2"}, [("132.4", "4276.2")]),
         ("L11 10/11/2026 O1 4268", {}, {1: "4268"}, {}, []),
         ("Loader 11 10-11\nT1 nil T2 0", {2: 0}, {}, {}, []),  # nil = nothing to save, 0 = zero trips
+        # O and C without the digit take the shift of the line's T: T1 → 1st shift
+        ("L11 10 -11\nT1 47 O 4847.8 C 4854.2\nH 166 4851.7", {1: 47}, {1: "4847.8"}, {1: "4854.2"}, [("166", "4851.7")]),
+        ("L11 10-11\nT1 37 O 4268 C 4272\nT2 35 o: 4272 c-4276.2\nT3 40 O3 4276.2 C 4280",
+         {1: 37, 2: 35, 3: 40}, {1: "4268", 2: "4272", 3: "4276.2"}, {1: "4272", 2: "4276.2", 3: "4280"}, []),
+        ("L11 10-11\nT2 35\nO 4272\nC 4276.2", {2: 35}, {2: "4272"}, {2: "4276.2"}, []),  # the only shift
+        ("L11 10-11\nO 4268 C 4272 T1 37", {1: 37}, {1: "4268"}, {1: "4272"}, []),  # T after them on the line
     ],
 )
 def test_any_mix_of_codes(text, trips, opening, closing, refills):
@@ -86,6 +92,9 @@ def test_date_without_year_is_the_latest_past_one():
         ("L11 10-11\nH", "H: litres missing"),
         ("L11 10-11\nHSD 132.4 4276.2", "put + between fills, or use 'H <litres> <HM>'"),
         ("L11 10-11\nO1 4268 O1 4270", "O1 (opening HM) given twice"),
+        ("L11 10-11\nT1 37 O1 4268 O 4270", "O1 (opening HM) given twice"),
+        ("L11 10-11\nT1 37\nT2 35\nO 4268", "O 4268 (opening HM): which shift?"),
+        ("L11 10-11\nC 4276.2", "C 4276.2 (closing HM): which shift?"),
         ("L11 10-11\nT1", "T1: no number after it"),
         ("L11 10-11\nT1 36.5", "trips must be a whole number"),
         ("L11\nT1 36", "Date missing"),

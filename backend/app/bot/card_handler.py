@@ -24,13 +24,16 @@ CARD_FORMAT_HELP = (
     f"<code>{h(CARD_FORMAT)}</code>\n\n"
     "<code>L11 10-11</code> first line: loader and date\n"
     "<code>T1</code> <code>T2</code> <code>T3</code> trips of the 1st / 2nd / 3rd shift → Card Details\n"
-    "<code>O1</code> … <code>O3</code> opening HM, <code>C1</code> … <code>C3</code> closing HM → Opening and Closing\n"
+    "<code>O1</code> … <code>O3</code> opening HM, <code>C1</code> … <code>C3</code> closing HM → Opening and Closing. "
+    "<code>O</code> and <code>C</code> without the number take the shift of the line's T: "
+    "<code>T1 47 O 4847.8 C 4854.2</code> is the 1st shift.\n"
     "<code>H 132.4 4276.2</code> diesel refill: litres, then the HM at the refill → hsd avg (new row, date "
     "filled in) and HSD Fuel in Card Details. One <code>H</code> per refill.\n"
     "<code>T 110</code> (a space, no shift) the day's total trips, for a loader with one row per day "
     "(Loader 8): <code>L08 10-11 H 120 5355.2 T 110</code> → HSD, HM, Total TRIP and the AVG formula.\n"
     "<code>SO</code> operator code at the end of the shift's line (anywhere if the message has one shift) → "
-    "the operator's full name in the Operator Attendance table. /operators lists the codes.\n\n"
+    "the operator's full name in the Operator Attendance table. The start of the name works too "
+    "(<code>Vish</code> for Vishanu). /operators lists the codes.\n\n"
     "• Send only what you have, e.g. <code>L11 10-11 C3 4291.5</code>; other cells are left as they are.\n"
     "• A value already in the sheet is replaced only after you see it in the preview and confirm.\n"
     "• A refill sent again (same litres and HM) is not added twice.\n"
@@ -212,9 +215,11 @@ def render_card_result(card: CardEntry) -> str:
 
 def resolve_operators(service: OperatorService, parsed: ParsedCard) -> tuple[list[dict], list[str]]:
     """The message's operator words -> [{"shift", "code", "name"}], or what is wrong with them."""
-    found, unknown = service.resolve([word for word, _ in parsed.operator_words])
+    found, unknown, ambiguous = service.resolve([word for word, _ in parsed.operator_words])
     problems = [
         f"'{word}' is not an operator code — send /operators for the codes (admin: /operator_add <name>)" for word in unknown
+    ] + [
+        f"'{word}' could be " + " or ".join(f"{o.name} ({o.code})" for o in ops) + " — write the code" for word, ops in ambiguous.items()
     ]
     operators: list[dict] = []
     for word, shift in parsed.operator_words:

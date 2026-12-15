@@ -67,6 +67,8 @@ _SHIFT_TOKENS = {"1st": 1, "first": 1, "2nd": 2, "second": 2, "3rd": 3, "third":
 # T1 37 · O1 4268 · C1 4276.2 (T = trips, O = opening HM, C = closing HM; the digit, written right
 # after the letter, is the shift)
 _CODE_RE = re.compile(r"(?<![a-z0-9])(?P<code>[toc])(?P<shift>[1-3])(?![\d.,])[ \t]*[:=\-]*[ \t]*(?P<val>\d[\d.,]*|nil+)?", re.I)
+# O 4847.8 · C 4854.2 without the digit: the shift of the T1/T2/T3 on the same line
+_BARE_CODE_RE = re.compile(r"(?<![a-z0-9])(?P<code>[oc])(?![a-z0-9])[ \t]*[:=\-]*[ \t]*(?P<val>\d[\d.,]*|nil+)", re.I)
 # T 110 / Total 110 / Trips: 110 — the day's total trips. A space or ":" is needed after T, so "T137"
 # (a mistyped "T1 37") is reported instead of being read as 137 trips.
 _TOTAL_TRIPS_RE = re.compile(
@@ -148,19 +150,21 @@ class _Body:
     def unread_numbers(self) -> list[str]:
         return [t for t in re.findall(r"\S*\d\S*", self._rest()) if not _WORD_RE.fullmatch(t.strip("'\"‘’“”`()"))]
 
+    def line_shift(self, index: int) -> int | None:
+        """The shift of the line holding ``index``: the nearest shift code before it on the line,
+        else the first one after it; None when the line has none."""
+        start = self.text.rfind("\n", 0, index) + 1
+        end = self.text.find("\n", index)
+        end = len(self.text) if end < 0 else end
+        line = [(pos, shift) for pos, shift in self.shift_marks if start <= pos < end]
+        before = [shift for pos, shift in line if pos < index]
+        after = [shift for pos, shift in line if pos > index]
+        return before[-1] if before else after[0] if after else None
+
     def unread_words(self) -> list[tuple[str, int | None]]:
         """Leftover words with the shift of their line: the nearest shift code before the word on
         its line, else the first one after it; None when the line has none."""
-        words = []
-        for match in _WORD_RE.finditer(self._rest()):
-            start = self.text.rfind("\n", 0, match.start()) + 1
-            end = self.text.find("\n", match.start())
-            end = len(self.text) if end < 0 else end
-            line = [(pos, shift) for pos, shift in self.shift_marks if start <= pos < end]
-            before = [shift for pos, shift in line if pos < match.start()]
-            after = [shift for pos, shift in line if pos > match.start()]
-            words.append((match.group(0), before[-1] if before else after[0] if after else None))
-        return words
+        return [(match.group(0), self.line_shift(match.start())) for match in _WORD_RE.finditer(self._rest())]
 
 
 def _header(text: str) -> str:
@@ -280,6 +284,28 @@ def _parse_codes(body: _Body, card: ParsedCard, errors: list[str]) -> None:
             errors.append(f"{code}{shift} ({name}): {exc}")
 
 
+def _parse_bare_codes(body: _Body, card: ParsedCard, errors: list[str]) -> None:
+    """"T1 47 O 4847.8 C 4854.2": O and C without a digit belong to the line's shift (T1 → 1st),
+    or to the only shift when the message has one."""
+    shifts = {shift for _, shift in body.shift_marks}
+    for match in _BARE_CODE_RE.finditer(body.text):
+        if body.is_read(match.start()):
+            continue
+        body.take(match.start(), match.end())
+        code, value = match["code"].upper(), match["val"]
+        name = "opening HM" if code == "O" else "closing HM"
+        shift = body.line_shift(match.start()) or (next(iter(shifts)) if len(shifts) == 1 else None)
+        if shift is None:
+            errors.append(f"{code} {value} ({name}): which shift? Put it on the shift's line ('T1 47 {code} {value}') or write {code}1/{code}2/{code}3")
+            continue
+        if _NIL_RE.match(value):
+            continue
+        try:
+            _put(card.opening if code == "O" else card.closing, shift, parse_decimal(value), f"{code}{shift} ({name})", errors)
+        except ValueError as exc:
+            errors.append(f"{code}{shift} ({name}): {exc}")
+
+
 def _parse_total_trips(body: _Body, card: ParsedCard, errors: list[str]) -> None:
     for match in _TOTAL_TRIPS_RE.finditer(body.text):
         if body.is_read(match.start()):
@@ -358,6 +384,7 @@ def parse_card(raw_text: str, *, today: date) -> ParsedCard:
     _parse_hsd_lines(body, card.refills, errors)
     _parse_shift_lines(body, card.trips, errors)
     _parse_codes(body, card, errors)
+    _parse_bare_codes(body, card, errors)
     _parse_total_trips(body, card, errors)
     _parse_refills(body, card.refills, errors)
     errors += [f"Could not read '{token}'" for token in _header_leftovers(header) + body.unread_numbers()]

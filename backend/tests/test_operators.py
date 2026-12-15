@@ -133,6 +133,21 @@ def test_unknown_code_and_unplaced_operator_are_refused(bot, container):
         assert s.scalars(select(CardEntry)).first() is None  # nothing was saved for either
 
 
+def test_start_of_a_name_is_enough(bot, container):
+    """As the operators write it: "Vish" for Vishanu, with O and C taking T1's shift."""
+    setup_shared(container, bot)
+    op_ws, _ = operator_tab(container)
+    add_operators(bot, "Sohel, Vishanu, Shaimmi, Shankar, Nilesh")
+    summary, _ = send_and_confirm(bot, "L11 09-11\nT1 47 O 4268 C 4272\nT2 40 Nil\nT3 35 shai")
+    assert "• 1st: Sohel" not in summary["text"]
+    assert ops(op_ws) == (None, None, "Shaimmi")  # "Nil" is the nil value, not Nilesh
+    send_and_confirm(bot, "L11 09-11\nT1 47 O 4268 C 4272\nVish")
+    assert ops(op_ws) == ("Vishanu", None, "Shaimmi")
+    text = bot.send("L11 09-11\nT2 40 Sha", user_id=ADMIN_ID)["text"]
+    assert "'Sha' could be Shaimmi (SH1) or Shankar (SH2) — write the code" in text
+    assert "'Sh' is not an operator code" in bot.send("L11 09-11\nT2 40 Sh", user_id=ADMIN_ID)["text"]  # two letters: codes only
+
+
 def test_words_are_ignored_while_no_operator_is_set_up(bot, container):
     ws, _ = setup_shared(container, bot)
     operator_tab(container)
